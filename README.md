@@ -62,7 +62,7 @@ GET_IMAGE_ACCESS_TEAM=noisy-union-cf27.cloudflareaccess.com
 GET_IMAGE_ACCESS_AUD=<the application's AUD tag from Zero Trust, Access, Applications>
 ```
 
-Model settings, also in the env file: `GET_IMAGE_QUANTIZE` (default 8; 4 is faster but loses more of the person's detail) and `GET_IMAGE_STEPS` (default 4).
+Model settings, also in the env file: `GET_IMAGE_QUANTIZE` (default 8; 4 is faster but loses more of the person's detail), `GET_IMAGE_STEPS` (default 4) and `GET_IMAGE_PORTRAIT_PROMPT` (replaces the professional portrait instruction; name only what should change, because features you describe get exaggerated).
 
 ## API
 
