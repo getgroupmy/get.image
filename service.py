@@ -1,5 +1,7 @@
 """Single-process GET.IMAGE MVP. Native macOS MFLUX inference."""
 import io
+import hashlib
+import logging
 import json
 import os
 import secrets
@@ -39,7 +41,7 @@ def db():
 def initialize():
     global KEYS
     config = json.loads(os.environ.get("GET_IMAGE_APP_KEYS", "{}"))
-    if not isinstance(config, dict) or not config or any(
+    if not isinstance(config, dict) or any(
         not isinstance(k, str) or not k or not isinstance(v, str) or len(v) < 32
         or v.startswith("REPLACE_") for k, v in config.items()
     ) or len(set(config.values())) != len(config):
@@ -49,13 +51,26 @@ def initialize():
     ROOT.chmod(0o700)
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS clients (name TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1)")
+        c.execute("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY, at REAL NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL)")
         c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
+    # Reclaim orphaned uploads from interrupted jobs.
+    with db() as c:
+        failed = c.execute("SELECT id FROM jobs WHERE status='failed'").fetchall()
+    for row in failed:
+        shutil.rmtree(path_for(row["id"]), ignore_errors=True)
 
 def owner(authorization: str = Header(default="")):
     token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
     for name, key in KEYS.items():
         if secrets.compare_digest(token.encode(), key.encode()):
             return name
+    if token:
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with db() as c:
+            client = c.execute("SELECT name FROM clients WHERE key_hash=? AND enabled=1", (digest,)).fetchone()
+        if client:
+            return client["name"]
     raise HTTPException(401, "Invalid application credentials")
 
 def path_for(job_id):
@@ -90,9 +105,24 @@ def run_job(row):
     (directory / "raw.png").unlink(missing_ok=True)
     (directory / "input.png").unlink(missing_ok=True)
 
+def expire():
+    cutoff = time.time() - int(os.environ.get("GET_IMAGE_RETENTION_HOURS", "24")) * 3600
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        rows = c.execute("SELECT id FROM jobs WHERE status IN ('succeeded','failed') AND created<?", (cutoff,)).fetchall()
+        c.executemany("DELETE FROM jobs WHERE id=?", [(r["id"],) for r in rows])
+    for row in rows:
+        shutil.rmtree(path_for(row["id"]), ignore_errors=True)
+
 def worker():
     while not STOP.is_set():
-        row = claim()
+        try:
+            expire()
+            row = claim()
+        except Exception:
+            logging.exception("Queue unavailable")
+            STOP.wait(5)
+            continue
         if not row:
             STOP.wait(1)
             continue
@@ -203,3 +233,7 @@ def delete(job_id: str, application: str = Depends(owner)):
             raise HTTPException(409, "Job is running")
         c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     shutil.rmtree(path_for(job_id), ignore_errors=True)
+
+
+from admin_console import install_admin
+install_admin(app)
