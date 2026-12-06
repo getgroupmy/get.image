@@ -40,23 +40,14 @@ PRESETS = {
 # person's detail than 4-bit; the 4B model fits in memory either way on a 24 GB Mac mini.
 QUANTIZE = os.environ.get("GET_IMAGE_QUANTIZE", "8")
 STEPS = os.environ.get("GET_IMAGE_STEPS", "4")
-# Models get.image can run. FLUX.2 Klein 4B is fast and can be trained on a face; FLUX 3 Image Klein is newer and
-# sharper but about four times slower, cannot be trained in mflux, and its licence limits commercial use
-# (FLUX Kommunity License: fine below US$5M yearly revenue). q8 FLUX 3 peaks near 23 GB, so it defaults to q6.
+# Models get.image can run; the console shows a model picker only when there is more than one.
 MODELS = {
-    "flux2-klein-4b": {"label": "FLUX.2 Klein 4B: fast, can use a trained face", "edit": "mflux-generate-flux2-edit",
+    "flux2-klein-4b": {"label": "FLUX.2 Klein 4B", "edit": "mflux-generate-flux2-edit",
                        "generate": "mflux-generate-flux2", "steps": STEPS, "quantize": QUANTIZE, "faces": True},
-    "flux3-image-klein": {"label": "FLUX 3 Klein: newer and sharper, about 4x slower", "edit": "mflux-generate-flux3-edit",
-                          "generate": "mflux-generate-flux3", "steps": os.environ.get("GET_IMAGE_FLUX3_STEPS", "16"),
-                          "quantize": os.environ.get("GET_IMAGE_FLUX3_QUANTIZE", "6"), "faces": False},
 }
 DEFAULT_MODEL = os.environ.get("GET_IMAGE_MODEL", "flux2-klein-4b")
 if DEFAULT_MODEL not in MODELS:
     DEFAULT_MODEL = "flux2-klein-4b"
-# FLUX 3 follows prompts written as a caption of the finished picture better than instructions.
-FLUX3_PORTRAIT = ("A studio headshot photograph of the same person as in the reference image, with the same face, hair "
-                  "and beard, facing the camera straight on, eyes open and looking into the lens, neutral expression, "
-                  "black collared shirt, plain white background, soft even front lighting.")
 # Face training (LoRA) settings. Training runs on the base (undistilled) model; the result is used with the 4B model.
 TRAIN_MODEL = os.environ.get("GET_IMAGE_TRAIN_MODEL", "flux2-klein-base-4b")
 TRAIN_STEPS = int(os.environ.get("GET_IMAGE_TRAIN_STEPS", "1000"))
@@ -314,15 +305,13 @@ def job_prompt(row, model, face):
     preset, prompt = row["preset"], row["prompt"]
     if preset == "face_portrait":
         return FACE_PORTRAIT.format(token=face["token"])
-    if preset == "professional_portrait" and model == "flux3-image-klein" and not os.environ.get("GET_IMAGE_PORTRAIT_PROMPT"):
-        prompt = FLUX3_PORTRAIT
     if face is not None:
         prompt += f" The person is {face['token']}."
     return prompt
 
 def run_job(row):
     directory = path_for(row["id"])
-    model = row["model"] or DEFAULT_MODEL
+    model = row["model"] if row["model"] in MODELS else DEFAULT_MODEL  # jobs queued for a removed model
     spec = MODELS[model]
     face = None
     if row["face"]:
@@ -343,7 +332,7 @@ def run_job(row):
         cmd.extend(["--image-paths", str(directory / "input.png")])
         if (directory / "ref.png").exists():
             cmd.append(str(directory / "ref.png"))
-    # The first run of a model downloads its weights (about 20 GB for FLUX 3), so allow an hour.
+    # The first run of a model downloads its weights, so allow an hour.
     run_model(cmd, directory, timeout=3600, log=directory / "model.log")
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
@@ -358,9 +347,9 @@ def run_job(row):
 
 def explain_failure(row, error, log):
     """A short, prompt-free reason for a failed job, shown in the console."""
-    model = row["model"] or DEFAULT_MODEL
+    model = row["model"] if row["model"] in MODELS else DEFAULT_MODEL
     if isinstance(error, FileNotFoundError):
-        return f'{MODELS[model]["label"].split(":")[0]} is not installed on this Mac. In Terminal: uv tool install --upgrade "mflux>=0.24"'
+        return f'{MODELS[model]["label"]} is not installed on this Mac. In Terminal: uv tool install --upgrade "mflux>=0.24"'
     if isinstance(error, TimeoutError):
         return "The model took longer than an hour. The first run downloads the model; try again once it has finished."
     try:
@@ -371,8 +360,7 @@ def explain_failure(row, error, log):
         text = text.replace(row["prompt"], "[prompt]")
     low = text.lower()
     if "gated" in low or "401 client error" in low or "access to model" in low or "403 client error" in low:
-        repo = "black-forest-labs/flux-3-image-klein" if model == "flux3-image-klein" else "the model's page"
-        return (f"The model download needs a Hugging Face account. Accept the licence at huggingface.co/{repo}, "
+        return ("The model download needs a Hugging Face account. Accept the licence on the model's Hugging Face page, "
                 "then on the Mac mini run: uvx --from huggingface_hub hf auth login")
     if "out of memory" in low or "outofmemory" in low or "memoryerror" in low or "insufficient memory" in low:
         return "The Mac ran out of memory. Close other apps, or set a lower quantize in the env file."
@@ -557,7 +545,7 @@ def create_job(application, preset, prompt, image, reference=None, model=None, f
     if preset not in (*PRESETS, "custom_edit", "generate") and not (preset == "face_portrait" and face is not None):
         raise HTTPException(400, "Unknown preset" if preset != "face_portrait" else "Choose a trained face")
     if face is not None and not MODELS[model]["faces"]:
-        raise HTTPException(400, "Trained faces work only with FLUX.2 Klein 4B")
+        raise HTTPException(400, "Trained faces do not work with this model")
     if len(prompt) > 1500:
         raise HTTPException(400, "Prompt too long")
     recipe = prompt.strip() if preset in ("custom_edit", "generate") else ""

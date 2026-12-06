@@ -525,16 +525,16 @@ def test_try_it_model_choice_and_stars(console):
     with console_client() as client:
         login(client, "kabeer")
         assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x", "model": "nope"}).status_code == 400
-        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "professional_portrait", "model": "flux3-image-klein"},
+        assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x", "model": "flux3-image-klein"}).status_code == 400
+        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "professional_portrait", "model": "flux2-klein-4b"},
                         files={"image": ("a.png", png(), "image/png")})
         assert r.status_code == 202
         jobs = wait_try(client)
         _, calls = console
         cmd = calls[-1]
-        assert cmd[0] == "mflux-generate-flux3-edit" and cmd[cmd.index("--model") + 1] == "flux3-image-klein"
-        assert cmd[cmd.index("--steps") + 1] == "16"
-        assert "reference image" in next(a for a in cmd if a.startswith("--prompt="))
-        assert jobs[0]["model"] == "flux3-image-klein" and jobs[0]["starred"] is False
+        assert cmd[0] == "mflux-generate-flux2-edit" and cmd[cmd.index("--model") + 1] == "flux2-klein-4b"
+        assert list(client.get("/admin/api/try").json()["models"]) == ["flux2-klein-4b"]
+        assert jobs[0]["model"] == "flux2-klein-4b" and jobs[0]["starred"] is False
         client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "a red bicycle"})
         jobs = wait_try(client)
         mine = next(j for j in jobs if j["preset"] == "generate")
@@ -581,9 +581,6 @@ def test_face_training_and_use(console, monkeypatch):
         assert cmd[0] == "mflux-generate-flux2" and cmd[cmd.index("--lora") + 1].endswith("lora.safetensors")
         token = caption.removeprefix("a photo of ")
         assert token in next(a for a in cmd if a.startswith("--prompt="))
-        # Faces do not work with FLUX 3.
-        assert client.post("/admin/api/try", headers=CHANGE,
-                           data={"preset": "face_portrait", "face": fid, "model": "flux3-image-klein"}).status_code == 400
         # A result can be added to the photos for the next training.
         r = client.post(f"/admin/api/faces/{fid}/photos/from-result", headers=CHANGE, data={"job_id": jobs[0]["id"]})
         assert r.status_code == 200 and len(r.json()["photos"]) == 11
@@ -598,8 +595,8 @@ def test_failure_reason_is_shown(console, monkeypatch):
     monkeypatch.setattr(service, "run_model", gated)
     with console_client() as client:
         login(client, "kabeer")
-        client.post("/admin/api/try", headers=CHANGE, data={"preset": "professional_portrait", "model": "flux3-image-klein"},
+        client.post("/admin/api/try", headers=CHANGE, data={"preset": "professional_portrait"},
                     files={"image": ("a.png", png(), "image/png")})
         job = wait_try(client)[0]
-        assert job["status"] == "failed" and "huggingface.co/black-forest-labs/flux-3-image-klein" in job["error"]
+        assert job["status"] == "failed" and "Hugging Face" in job["error"]
         assert not service.path_for(job["id"]).exists()

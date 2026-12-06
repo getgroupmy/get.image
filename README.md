@@ -47,9 +47,7 @@ Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloud
 
 `https://image.getcdn.link/admin` is the admin console, laid out like the get.sms console: Overview, Apps (create and revoke API keys, usage, example calls), Try it (make an image from the browser; custom edits can take a second image to copy from, e.g. "use the beard from image 2"), Jobs (status only, never prompts or images), Users, Audit, Changelog (update get.image from the page) and Account (change your password).
 
-### Models, favourites and faces
-
-Try it can run two models. **FLUX.2 Klein 4B** (default, Apache 2.0) is fast and can use a trained face. **FLUX 3 Image Klein** is newer and sharper, takes several minutes per image, needs about 20 GB of downloads on first use and runs at 6-bit (`GET_IMAGE_FLUX3_QUANTIZE`) so it fits a 24 GB Mac. Its weights are under the FLUX Kommunity License: commercial use only below US$5M yearly revenue. `GET_IMAGE_MODEL` picks the model the API uses.
+### Favourites and faces
 
 Star the results you like: they become favourites in Try it (preset, model, face and your instructions), so a good recipe can be reused.
 
