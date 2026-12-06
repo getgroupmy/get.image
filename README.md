@@ -47,14 +47,15 @@ Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloud
 
 `https://image.getcdn.link/admin` is the admin console, laid out like the get.ocr, get.ekyc and get.sms consoles: API clients (create and revoke app keys, usage per client, activity log), Try it (make an image from the browser), Jobs (status of recent jobs, never prompts or images) and Integrate (example calls).
 
-Sign-in is Cloudflare Access (application "get.image console", policy "GET.route admins"). The service also verifies the Access login token itself, so the console stays closed even if a request reaches the Mac without passing Access. Turn it on by adding these two lines to `~/.config/get-image/env` and re-running `./deploy/setup-mac.sh`:
+Sign-in is Cloudflare Access with a one-time code sent by email (application "get.image console"). Access only proves the person owns the email; the console's People tab decides who gets in, with roles viewer (look, Try it), admin (also API clients) and owner (also People). Owners are set on the Mac mini. The service verifies the Access login token itself, so the console stays closed even if a request reaches the Mac without passing Access. Turn it on by adding these lines to `~/.config/get-image/env` and re-running `./deploy/setup-mac.sh`:
 
 ```sh
 GET_IMAGE_ACCESS_TEAM=noisy-union-cf27.cloudflareaccess.com
 GET_IMAGE_ACCESS_AUD=<the application's AUD tag from Zero Trust, Access, Applications>
+GET_IMAGE_CONSOLE_OWNERS=you@example.com
 ```
 
-Without them `/admin` answers 404. Keys made in the console are stored only as SHA-256 hashes and work alongside the keys in `GET_IMAGE_APP_KEYS`. Images made in Try it belong to the signed-in person and are not visible to apps or other people.
+Without the first two `/admin` answers 404; without an owner nobody gets in. Keys made in the console are stored only as SHA-256 hashes and work alongside the keys in `GET_IMAGE_APP_KEYS`. Images made in Try it belong to the signed-in person and are not visible to apps or other people.
 
 ## API
 

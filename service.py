@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 import hashlib
+import html
 import re
 
 import jwt
@@ -34,6 +35,9 @@ CURRENT = None  # the running model process, so shutdown can stop it
 ACCESS = {}  # Cloudflare Access team domain and audience tag for the web page
 CONSOLE_PREFIX = "console:"  # owner prefix for jobs started from the console's Try it tab
 CONSOLE_HTML = Path(__file__).with_name("admin.html")
+OWNERS = set()  # console owners, from GET_IMAGE_CONSOLE_OWNERS; they manage who else can sign in
+ROLES = ("admin", "viewer")
+EMAIL = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}")
 CLIENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{1,59}")
 
 @contextmanager
@@ -64,6 +68,8 @@ def initialize():
     ACCESS.clear()
     if team:
         ACCESS.update(team=team, aud=aud)
+    OWNERS.clear()
+    OWNERS.update(e.strip().lower() for e in os.environ.get("GET_IMAGE_CONSOLE_OWNERS", "").split(",") if e.strip())
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     ROOT.chmod(0o700)
     with db() as c:
@@ -73,6 +79,8 @@ def initialize():
         # One line per job, kept after the job and its image are deleted. No prompt or image.
         c.execute("CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, finished REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, action TEXT NOT NULL, target TEXT, by TEXT, origin TEXT)")
+        # People allowed into the console besides the owners. Cloudflare Access only proves they own the email.
+        c.execute("CREATE TABLE IF NOT EXISTS console_users (email TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, created REAL NOT NULL, last_seen REAL)")
         interrupted = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='running'")]
         c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
         c.execute("UPDATE usage SET status='failed', finished=? WHERE status='running'", (time.time(),))
@@ -103,7 +111,7 @@ def access_jwks(team):
         _JWKS[team] = jwt.PyJWKClient(f"https://{team}/cdn-cgi/access/certs", lifespan=3600)
     return _JWKS[team]
 
-def console_user(cf_access_jwt_assertion: str = Header(default="")):
+def access_email(cf_access_jwt_assertion: str = Header(default="")):
     """The signed-in person's email, from the login token Cloudflare Access adds.
 
     The token is verified here as well as at Cloudflare, so the console stays
@@ -121,6 +129,31 @@ def console_user(cf_access_jwt_assertion: str = Header(default="")):
     if not isinstance(email, str) or "@" not in email:
         raise HTTPException(403, "Sign in through Cloudflare Access")
     return email.lower()
+
+def role_of(email):
+    if email in OWNERS:
+        return "owner"
+    with db() as c:
+        row = c.execute("SELECT role FROM console_users WHERE email=?", (email,)).fetchone()
+        if row:
+            c.execute("UPDATE console_users SET last_seen=? WHERE email=?", (time.time(), email))
+    return row["role"] if row else None
+
+def console_user(email: str = Depends(access_email)):
+    """Only owners and people on the console's People list get in."""
+    if not role_of(email):
+        raise HTTPException(403, "This email is not on the console's list of people")
+    return email
+
+def console_admin(email: str = Depends(console_user)):
+    if role_of(email) not in ("owner", "admin"):
+        raise HTTPException(403, "Viewers may look and try images, not change settings")
+    return email
+
+def console_owner(email: str = Depends(console_user)):
+    if role_of(email) != "owner":
+        raise HTTPException(403, "Only an owner manages who can sign in")
+    return email
 
 def same_origin(x_requested_with: str = Header(default="")):
     """Changes from the console must carry a header other sites cannot send without CORS."""
@@ -350,8 +383,23 @@ def audit(action, target, who, request):
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else None
 
+NO_ACCESS_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>GET IMAGE console</title>
+<style>:root{--bg:#f6f7f9;--card:#fff;--ink:#16202c;--muted:#5b6777;--line:#dfe3e9;--accent:#6d3fd1}
+@media (prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1a2029;--ink:#e8ecf1;--muted:#9aa6b5;--line:#2c3541;--accent:#b19cf7}}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:520px;margin:12vh auto;padding:0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px}
+h1{font-size:17px;margin:0 0 10px}p{margin:0 0 10px;color:var(--muted)}a{color:var(--accent)}</style></head>
+<body><main><div class="card"><h1>No access to GET IMAGE</h1>
+<p>You are signed in as <b id="who"></b>, but this email is not on the console's list of people.</p>
+<p>Ask an owner to add you on the People page, then reload this page.</p>
+<p><a href="/cdn-cgi/access/logout">Sign out and use another email</a></p></div></main></body></html>"""
+
 @app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
-def console_page(user: str = Depends(console_user)):
+def console_page(email: str = Depends(access_email)):
+    if not role_of(email):
+        page = NO_ACCESS_HTML.replace('<b id="who"></b>', "<b>" + html.escape(email) + "</b>")
+        return HTMLResponse(page, status_code=403, headers=CONSOLE_HEADERS)
     return HTMLResponse(CONSOLE_HTML.read_text(), headers=CONSOLE_HEADERS)
 
 @app.get("/admin/api/overview", include_in_schema=False)
@@ -375,7 +423,7 @@ def console_overview(user: str = Depends(console_user)):
                 **usage_of(n)} for n in KEYS]
     clients += [{"id": r["id"], "name": r["name"], "key_prefix": r["key_prefix"], "active": bool(r["active"]),
                  "created_at": iso(r["created"]), "from_config": False, **usage_of(r["name"])} for r in rows]
-    return {"user": user, "model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")),
+    return {"user": user, "role": role_of(user), "model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")),
             "stats": {"jobs": totals["total"], "today": totals["today"] or 0, "succeeded": totals["ok"] or 0,
                       "failed": totals["failed"] or 0, "active": totals["active"] or 0,
                       "avg_seconds": round(totals["avg_s"]) if totals["avg_s"] else None},
@@ -384,7 +432,7 @@ def console_overview(user: str = Depends(console_user)):
                        "origin": r["origin"]} for r in log]}
 
 @app.post("/admin/api/clients", status_code=201, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_create_client(request: Request, name: str = Form(...), user: str = Depends(console_user)):
+def console_create_client(request: Request, name: str = Form(...), user: str = Depends(console_admin)):
     name = name.strip().lower()
     if not CLIENT_NAME.fullmatch(name) or name.startswith(CONSOLE_PREFIX) or name in KEYS:
         raise HTTPException(400, "Use 2-60 lowercase letters, digits, dots, dashes or underscores, not already in use")
@@ -400,7 +448,7 @@ def console_create_client(request: Request, name: str = Form(...), user: str = D
     return {"id": cid, "name": name, "api_key": key}
 
 @app.delete("/admin/api/clients/{cid}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_revoke_client(cid: str, request: Request, user: str = Depends(console_user)):
+def console_revoke_client(cid: str, request: Request, user: str = Depends(console_admin)):
     with db() as c:
         row = c.execute("SELECT name FROM clients WHERE id=? AND active=1", (cid,)).fetchone()
         if not row:
@@ -440,3 +488,39 @@ def console_try_image(job_id: str, user: str = Depends(console_user)):
 @app.delete("/admin/api/try/{job_id}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
 def console_try_delete(job_id: str, user: str = Depends(console_user)):
     delete_job(job_id, try_owner(user))
+
+@app.get("/admin/api/people", include_in_schema=False)
+def console_people(user: str = Depends(console_owner)):
+    with db() as c:
+        rows = c.execute("SELECT * FROM console_users ORDER BY created").fetchall()
+    return {"owners": sorted(OWNERS),
+            "people": [{"email": r["email"], "role": r["role"], "added_by": r["added_by"],
+                        "added_at": iso(r["created"]), "last_seen_at": iso(r["last_seen"])} for r in rows]}
+
+@app.post("/admin/api/people", status_code=201, include_in_schema=False, dependencies=[Depends(same_origin)])
+def console_add_person(request: Request, email: str = Form(...), role: str = Form("viewer"),
+                       user: str = Depends(console_owner)):
+    """Add someone, or change the role of someone already on the list."""
+    email = email.strip().lower()
+    if not EMAIL.fullmatch(email):
+        raise HTTPException(400, "Enter a full email address")
+    if role not in ROLES:
+        raise HTTPException(400, "Role must be admin or viewer")
+    if email in OWNERS:
+        raise HTTPException(400, "That email is an owner already (set on the Mac mini)")
+    with db() as c:
+        before = c.execute("SELECT role FROM console_users WHERE email=?", (email,)).fetchone()
+        if before:
+            c.execute("UPDATE console_users SET role=? WHERE email=?", (role, email))
+        else:
+            c.execute("INSERT INTO console_users VALUES (?,?,?,?,NULL)", (email, role, user, time.time()))
+    audit("person.role_changed" if before else "person.added", f"{email} as {role}", user, request)
+    return {"email": email, "role": role}
+
+@app.delete("/admin/api/people/{email}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
+def console_remove_person(email: str, request: Request, user: str = Depends(console_owner)):
+    email = email.strip().lower()
+    with db() as c:
+        if not c.execute("DELETE FROM console_users WHERE email=?", (email,)).rowcount:
+            raise HTTPException(404, "Not on the list")
+    audit("person.removed", email, user, request)

@@ -246,6 +246,7 @@ def signed_in(email="owner@example.com", changing=False):
 def console(env, monkeypatch):
     monkeypatch.setenv("GET_IMAGE_ACCESS_TEAM", TEAM)
     monkeypatch.setenv("GET_IMAGE_ACCESS_AUD", AUD)
+    monkeypatch.setenv("GET_IMAGE_CONSOLE_OWNERS", "Owner@Example.com")
     monkeypatch.setattr(service, "access_jwks", lambda team: FakeJwks())
     return env
 
@@ -313,7 +314,9 @@ def test_console_try_it_is_private_per_person(console):
             time.sleep(0.05)
         assert mine[0]["result"] == f"/admin/api/try/{job}/image"
         assert client.get(mine[0]["result"], headers=signed_in()).headers["content-type"] == "image/png"
-        # Another signed-in person and an app key cannot see it.
+        # Another person on the list and an app key cannot see it.
+        assert client.post("/admin/api/people", headers=signed_in(changing=True),
+                           data={"email": "other@example.com", "role": "viewer"}).status_code == 201
         assert client.get("/admin/api/try", headers=signed_in("other@example.com")).json()["jobs"] == []
         assert client.get(mine[0]["result"], headers=signed_in("other@example.com")).status_code == 404
         assert client.get("/v1/jobs/" + job, headers=A).status_code == 404
@@ -330,3 +333,64 @@ def test_deleting_queued_job_marks_usage_cancelled(console, no_worker):
         job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).json()["id"]
         assert client.delete("/v1/jobs/" + job, headers=A).status_code == 204
         assert client.get("/admin/api/jobs", headers=signed_in()).json()["jobs"][0]["status"] == "cancelled"
+
+
+def test_people_page_controls_who_gets_in(console):
+    with TestClient(service.app) as client:
+        stranger = signed_in("stranger@example.com")
+        page = client.get("/admin", headers=stranger)
+        assert page.status_code == 403
+        assert "stranger@example.com" in page.text and "not on the console" in page.text
+        assert client.get("/admin/api/overview", headers=stranger).status_code == 403
+        assert client.post("/admin/api/try", headers=signed_in("stranger@example.com", changing=True),
+                           data={"preset": "generate", "prompt": "x"}).status_code == 403
+
+        add = lambda email, role, who="owner@example.com": client.post(
+            "/admin/api/people", headers=signed_in(who, changing=True), data={"email": email, "role": role})
+        assert client.post("/admin/api/people", headers=signed_in(), data={"email": "v@example.com"}).status_code == 403
+        assert add("not-an-email", "viewer").status_code == 400
+        assert add("v@example.com", "superuser").status_code == 400
+        assert add("owner@example.com", "viewer").status_code == 400
+        assert add("V@Example.com", "viewer").status_code == 201
+        assert add("a@example.com", "admin").status_code == 201
+
+        # A viewer may look and try images, but not change clients or people.
+        viewer = signed_in("v@example.com")
+        assert client.get("/admin", headers=viewer).status_code == 200
+        assert client.get("/admin/api/overview", headers=viewer).json()["role"] == "viewer"
+        assert client.post("/admin/api/try", headers=signed_in("v@example.com", changing=True),
+                           data={"preset": "generate", "prompt": "x"}).status_code == 202
+        assert client.post("/admin/api/clients", headers=signed_in("v@example.com", changing=True),
+                           data={"name": "nope"}).status_code == 403
+        # An admin may manage API clients, but only owners manage people.
+        assert client.post("/admin/api/clients", headers=signed_in("a@example.com", changing=True),
+                           data={"name": "by.admin"}).status_code == 201
+        assert client.get("/admin/api/people", headers=signed_in("a@example.com")).status_code == 403
+        assert add("x@example.com", "viewer", who="a@example.com").status_code == 403
+
+        people = client.get("/admin/api/people", headers=signed_in()).json()
+        assert people["owners"] == ["owner@example.com"]
+        assert [(x["email"], x["role"]) for x in people["people"]] == [("v@example.com", "viewer"), ("a@example.com", "admin")]
+        assert people["people"][0]["last_seen_at"] is not None
+
+        # Changing a role and removing someone take effect on their next request.
+        assert add("v@example.com", "admin").status_code == 201
+        assert client.get("/admin/api/overview", headers=viewer).json()["role"] == "admin"
+        assert client.delete("/admin/api/people/v@example.com", headers=signed_in()).status_code == 403
+        assert client.delete("/admin/api/people/v@example.com", headers=signed_in(changing=True)).status_code == 204
+        assert client.get("/admin/api/overview", headers=viewer).status_code == 403
+        assert client.delete("/admin/api/people/v@example.com", headers=signed_in(changing=True)).status_code == 404
+        actions = [a["action"] for a in client.get("/admin/api/overview", headers=signed_in()).json()["audit"]]
+        assert actions[:3] == ["person.removed", "person.role_changed", "client.created"]
+
+
+def test_console_without_owners_lets_nobody_in(env, monkeypatch):
+    monkeypatch.setenv("GET_IMAGE_ACCESS_TEAM", TEAM)
+    monkeypatch.setenv("GET_IMAGE_ACCESS_AUD", AUD)
+    monkeypatch.delenv("GET_IMAGE_CONSOLE_OWNERS", raising=False)
+    monkeypatch.setattr(service, "access_jwks", lambda team: FakeJwks())
+    with TestClient(service.app) as client:
+        assert client.get("/admin", headers=signed_in()).status_code == 403
+        assert client.get("/admin/api/overview", headers=signed_in()).status_code == 403
+        # The app API keeps working.
+        assert client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).status_code == 202

@@ -27,7 +27,7 @@
   p { margin:0 0 10px; } .muted { color:var(--muted); } .small { font-size:13px; }
   a { color:var(--accent); }
   label { display:block; font-weight:600; font-size:13px; margin:10px 0 4px; }
-  input[type=text], input[type=file], select, textarea { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); font:inherit; }
+  input[type=text], input[type=email], input[type=file], select, textarea { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); font:inherit; }
   textarea { min-height:80px; resize:vertical; }
   button.primary, button.plain, button.danger { padding:9px 14px; border-radius:8px; font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--ink); }
   button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); font-weight:600; }
@@ -69,6 +69,7 @@
     <button role="tab" data-tab="clients" aria-selected="true">API clients</button>
     <button role="tab" data-tab="try" aria-selected="false">Try it</button>
     <button role="tab" data-tab="jobs" aria-selected="false">Jobs</button>
+    <button role="tab" data-tab="people" aria-selected="false" hidden id="people-tab">People</button>
     <button role="tab" data-tab="integrate" aria-selected="false">Integrate</button>
   </nav>
   <p id="error" class="notice bad" hidden></p>
@@ -76,7 +77,7 @@
   <section data-panel="clients">
     <div class="stats" id="stats"></div>
     <div id="new-key" class="notice ok" hidden></div>
-    <div class="card">
+    <div class="card" id="client-new">
       <h2>New API client</h2>
       <p class="muted small">One client per app that will call this service. The key is shown once.</p>
       <form id="client-form" class="row">
@@ -143,6 +144,26 @@
     </div>
   </section>
 
+  <section data-panel="people" hidden>
+    <div class="card">
+      <h2>Who can sign in</h2>
+      <p class="muted small">People open <code id="console-url">/admin</code>, enter their email and type the one-time code Cloudflare sends them. Only emails on this list get into the console; anyone else sees a "No access" page. Changes take effect on their next click.</p>
+      <p class="muted small"><b>Viewer</b>: sees the console and can make images in Try it. <b>Admin</b>: can also create and revoke API clients. <b>Owner</b>: can also manage this list. Owners are set in <code>GET_IMAGE_CONSOLE_OWNERS</code> on the Mac mini.</p>
+      <form id="person-form" class="row">
+        <div><label for="p-email">Email</label><input type="email" id="p-email" maxlength="254" required autocomplete="off" placeholder="name@example.com"></div>
+        <div style="max-width:180px"><label for="p-role">Role</label><select id="p-role"><option value="viewer">Viewer</option><option value="admin">Admin</option></select></div>
+        <button class="primary" type="submit">Add</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>People</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Email</th><th>Role</th><th>Last sign-in</th><th>Added</th><th></th></tr></thead>
+        <tbody id="people"></tbody>
+      </table></div>
+    </div>
+  </section>
+
   <section data-panel="integrate" hidden>
     <div class="card">
       <h2>Calling the API</h2>
@@ -185,12 +206,15 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   if (b.dataset.tab === "clients") loadClients().catch((e) => showError(e.message));
   if (b.dataset.tab === "jobs") loadJobs().catch((e) => showError(e.message));
   if (b.dataset.tab === "try") loadResults().catch((e) => showError(e.message));
+  if (b.dataset.tab === "people") loadPeople().catch((e) => showError(e.message));
 }));
 
 // --- API clients ---
 async function loadClients() {
   const o = await api("/overview");
-  $("#who").textContent = o.user;
+  $("#who").textContent = o.user + (o.role === "owner" ? "" : " · " + o.role);
+  const canChange = o.role === "owner" || o.role === "admin";
+  $("#client-new").hidden = !canChange; $("#people-tab").hidden = o.role !== "owner";
   const stats = $("#stats"); stats.replaceChildren();
   const add = (v, label) => { const d = el("div", null, "stat"); d.append(el("b", String(v)), el("span", label)); stats.append(d); };
   add(o.stats.jobs, "jobs from apps"); add(o.stats.today, "in the last 24 h"); add(o.stats.failed, "failed");
@@ -204,6 +228,7 @@ async function loadClients() {
     tr.append(key, el("td", String(c.jobs)), el("td", String(c.failed)), el("td", when(c.last_used_at)));
     const act = el("td");
     if (c.from_config) act.append(el("span", "active", "tag ok"));
+    else if (c.active && !canChange) act.append(el("span", "active", "tag ok"));
     else if (c.active) { const rev = el("button", "Revoke", "danger"); rev.addEventListener("click", () => revoke(c)); act.append(rev); }
     else act.append(el("span", "revoked", "tag bad"));
     tr.append(act); tb.append(tr);
@@ -227,6 +252,41 @@ async function revoke(c) {
   if (!confirm("Revoke " + c.name + "? Its key stops working at once.")) return;
   try { await api("/clients/" + c.id, { method: "DELETE" }); $("#new-key").hidden = true; await loadClients(); } catch (e) { showError(e.message); }
 }
+
+// --- People ---
+async function loadPeople() {
+  const r = await api("/people");
+  const tb = $("#people"); tb.replaceChildren();
+  for (const email of r.owners) {
+    const tr = el("tr"); const role = el("td"); role.append(el("span", "owner", "tag ok"));
+    tr.append(el("td", email), role, el("td", ""), el("td", "server config", "muted small"), el("td")); tb.append(tr);
+  }
+  for (const x of r.people) {
+    const tr = el("tr");
+    const role = el("td"); const sel = el("select"); sel.style.width = "auto"; sel.style.padding = "4px 8px";
+    for (const v of ["viewer", "admin"]) sel.append(new Option(v === "admin" ? "Admin" : "Viewer", v, false, v === x.role));
+    sel.addEventListener("change", () => savePerson(x.email, sel.value).catch((e) => { showError(e.message); loadPeople(); }));
+    role.append(sel);
+    const act = el("td"); const rm = el("button", "Remove", "danger");
+    rm.addEventListener("click", async () => {
+      if (!confirm("Remove " + x.email + "? They lose access on their next click.")) return;
+      try { await api("/people/" + encodeURIComponent(x.email), { method: "DELETE" }); await loadPeople(); } catch (e) { showError(e.message); }
+    });
+    act.append(rm);
+    tr.append(el("td", x.email), role, el("td", when(x.last_seen_at)), el("td", when(x.added_at) + " by " + x.added_by, "small")); tr.append(act);
+    tb.append(tr);
+  }
+}
+async function savePerson(email, role) {
+  const fd = new FormData(); fd.append("email", email); fd.append("role", role);
+  await api("/people", { method: "POST", body: fd });
+}
+$("#person-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault(); showError("");
+  try { await savePerson($("#p-email").value.trim(), $("#p-role").value); $("#p-email").value = ""; await loadPeople(); }
+  catch (e) { showError(e.message); }
+});
+$("#console-url").textContent = location.origin + "/admin";
 
 // --- Try it ---
 function presetChanged() {
