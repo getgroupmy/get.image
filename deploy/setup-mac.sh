@@ -1,0 +1,47 @@
+#!/bin/bash
+# One-time setup of GET.IMAGE on an Apple Silicon Mac, run from the repo root.
+# Installs dependencies, creates app keys and installs a launchd agent that
+# keeps the API running on 127.0.0.1:8090. Safe to re-run.
+set -euo pipefail
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+LABEL="link.getcdn.image"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+ENV_DIR="$HOME/.config/get-image"
+LOG_DIR="$HOME/Library/Logs/get-image"
+
+[ "$(uname -sm)" = "Darwin arm64" ] || { echo "Needs an Apple Silicon Mac." >&2; exit 1; }
+command -v uv >/dev/null || { echo "Install uv first: brew install uv" >&2; exit 1; }
+
+cd "$REPO"
+[ -d .venv ] || python3 -m venv .venv
+.venv/bin/pip install -q --upgrade pip
+.venv/bin/pip install -q -r requirements.txt
+export PATH="$HOME/.local/bin:$PATH"
+command -v mflux-generate-flux2-edit >/dev/null || uv tool install mflux
+
+mkdir -p "$ENV_DIR" "$LOG_DIR"; chmod 700 "$ENV_DIR"
+if [ ! -f "$ENV_DIR/env" ]; then
+  umask 077
+  KEY="$(openssl rand -hex 32)"
+  printf "GET_IMAGE_APP_KEYS='{\"get.ride\":\"%s\"}'\nGET_IMAGE_DATA='%s/.get-image'\n" "$KEY" "$HOME" > "$ENV_DIR/env"
+  echo "Created $ENV_DIR/env with a new get.ride key. Copy it to the GET.RIDE backend's secrets:"
+  echo "  grep APP_KEYS $ENV_DIR/env"
+fi
+
+cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$REPO/deploy/run.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$LOG_DIR/api.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/api.log</string>
+</dict></plist>
+PL
+launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
+sleep 3
+curl -fsS http://127.0.0.1:8090/health && echo && echo "GET.IMAGE is running. Logs: $LOG_DIR/api.log"
