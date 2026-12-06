@@ -64,6 +64,15 @@
   .result .ph { aspect-ratio:7/9; border-radius:8px; background:var(--card); border:1px dashed var(--line); display:flex; align-items:center; justify-content:center; margin-bottom:8px; color:var(--mute); font-size:13px; text-align:center; padding:8px; }
   .result p { margin:0 0 6px; }
   .preview { max-width:200px; max-height:200px; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
+  .star { border:0; background:none; font-size:20px; line-height:1; cursor:pointer; color:var(--mute); padding:0 4px; }
+  .star.on { color:#e0a100; }
+  .faces { display:grid; gap:12px; }
+  .thumbs { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+  .thumbs figure { margin:0; position:relative; }
+  .thumbs img { width:72px; height:72px; object-fit:cover; border-radius:6px; border:1px solid var(--line); display:block; }
+  .thumbs button { position:absolute; top:2px; right:2px; border:0; border-radius:50%; width:20px; height:20px; line-height:18px; padding:0; background:rgba(0,0,0,.6); color:#fff; cursor:pointer; }
+  .meter { height:8px; border-radius:4px; background:var(--line); overflow:hidden; margin:6px 0; max-width:360px; }
+  .meter i { display:block; height:100%; background:var(--brand); }
   .pair { display:flex; flex-wrap:wrap; gap:16px; } .pair figure { margin:0; } .pair figcaption { margin-top:4px; font-size:13px; display:flex; gap:8px; align-items:center; }
 </style>
 </head>
@@ -74,6 +83,7 @@
     <button data-tab="overview" class="on">Overview</button>
     <button data-tab="apps">Apps</button>
     <button data-tab="try">Try it</button>
+    <button data-tab="faces">Faces</button>
     <button data-tab="jobs">Jobs</button>
     <button data-tab="users">Users</button>
     <button data-tab="audit">Audit</button>
@@ -144,13 +154,17 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
           <option value="white_background">White background</option>
           <option value="custom_edit">Edit a photo with my own instructions</option>
           <option value="generate">Make a new image from a description</option>
+          <option value="face_portrait">Portrait from a trained face (no photo needed)</option>
         </select></div>
+        <div><label for="tModel">Model</label><select id="tModel"></select></div>
+        <div><label for="tFace">Face</label><select id="tFace"><option value="">None</option></select></div>
+        <div><label for="tFav">Start from a favourite</label><select id="tFav"><option value="">Choose…</option></select></div>
         <div id="tFileBox"><label for="tFile">Photo (JPEG, PNG or WEBP, up to 10 MB)</label><input id="tFile" type="file" accept="image/jpeg,image/png,image/webp"></div>
         <div><label for="tVersions">Versions</label><select id="tVersions">
           <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4" selected>4 (pick the closest)</option>
         </select></div>
       </div>
-      <p class="mute" style="margin:8px 0 0">Each version starts from a different random seed, so faces vary. They are made one after another, about a minute each.</p>
+      <p class="mute" style="margin:8px 0 0">Each version starts from a different random seed, so faces vary. They are made one after another: about a minute each with FLUX.2, several minutes each with FLUX 3.</p>
       <div class="pair">
         <figure id="tFig1" class="hide"><img id="tPreview" class="preview" alt="Selected photo"><figcaption class="mute">Image 1: the photo to change</figcaption></figure>
         <figure id="tFig2" class="hide"><img id="tRefPreview" class="preview" alt="Second image"><figcaption class="mute">Image 2: reference <button class="btn" id="tRefClear" type="button">Remove</button></figcaption></figure>
@@ -161,6 +175,17 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
       <div id="tErr" class="err"></div>
     </div>
     <div class="card"><h2>Your results</h2><div class="results" id="results"></div><p id="resultsEmpty" class="mute hide">Nothing yet. Images you make here appear in this list.</p></div>
+  </section>
+
+  <section id="tab-faces" class="tab hide">
+    <div class="warnbox">Teach the model a face from real photos, so portraits keep that person's own face, beard and hair. Only add photos of yourself, or of someone who has agreed. Photos and the trained face stay on this Mac mini; deleting a face deletes both.</div>
+    <div class="card">
+      <h2>Add a face</h2>
+      <p class="mute">Then add 15–30 clear photos: different days, angles, light and clothes, the face filling a good part of the picture, no sunglasses, nobody else in the shot. Training runs on the Mac mini when no image is waiting and takes several hours, so start it in the evening. Image jobs started during training wait until it finishes.</p>
+      <div class="bar"><input id="fName" placeholder="Name, e.g. Me" maxlength="40"><button class="btn primary" id="fAdd">Add face</button></div>
+      <div id="fErr" class="err"></div>
+    </div>
+    <div class="faces" id="faces"></div>
   </section>
 
   <section id="tab-jobs" class="tab hide">
@@ -267,11 +292,11 @@ function notice(title, ...body) {
   $("dlg").onclose = null;
   $("dlg").showModal();
 }
-const PRESETS = { professional_portrait: "Professional portrait", white_background: "White background", custom_edit: "Own edit", generate: "New image" };
+const PRESETS = { professional_portrait: "Professional portrait", white_background: "White background", custom_edit: "Own edit", generate: "New image", face_portrait: "Portrait from a face" };
 
 let me = { perms: [] };
 const may = p => me.perms.includes(p);
-const TAB_PERM = { overview: "overview.view", apps: "overview.view", try: "try.use", jobs: "jobs.view", users: "users.manage", audit: "audit.view" };
+const TAB_PERM = { overview: "overview.view", apps: "overview.view", try: "try.use", faces: "try.use", jobs: "jobs.view", users: "users.manage", audit: "audit.view" };
 let tab = "overview";
 
 async function loadMe() {
@@ -296,7 +321,7 @@ function go(t) {
   tab = t; clearTimeout(polling);
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
   document.querySelectorAll(".tab").forEach(s => s.classList.toggle("hide", s.id !== "tab-" + t));
-  ({ overview: loadOverview, apps: loadApps, try: loadResults, jobs: loadJobs, users: loadUsers, audit: loadAudit, changes: loadChanges })[t]?.()
+  ({ overview: loadOverview, apps: loadApps, try: loadTry, faces: loadFaces, jobs: loadJobs, users: loadUsers, audit: loadAudit, changes: loadChanges })[t]?.()
     .catch(e => notice("Could not load", h("p", {}, e.message)));
 }
 $("nav").addEventListener("click", e => { if (e.target.dataset.tab) go(e.target.dataset.tab); });
@@ -351,10 +376,15 @@ $("aGo").onclick = async () => {
 document.querySelectorAll("[data-snippet]").forEach(p => { p.textContent = p.textContent.replaceAll("{BASE}", location.origin); });
 
 // --- try it ---------------------------------------------------------------------------
+const noPhoto = p => p === "generate" || p === "face_portrait";
 function presetChanged() {
   const p = $("tPreset").value;
-  $("tFileBox").classList.toggle("hide", p === "generate");
-  $("tFig1").classList.toggle("hide", p === "generate" || !$("tPreview").src);
+  if (p === "face_portrait") $("tModel").value = "flux2-klein-4b";
+  const canFace = $("tModel").value === "flux2-klein-4b";
+  $("tFace").disabled = !canFace;
+  if (!canFace) $("tFace").value = "";
+  $("tFileBox").classList.toggle("hide", noPhoto(p));
+  $("tFig1").classList.toggle("hide", noPhoto(p) || !$("tPreview").src);
   $("tRefBox").classList.toggle("hide", p !== "custom_edit");
   $("tFig2").classList.toggle("hide", p !== "custom_edit" || !$("tRefPreview").src);
   $("tPromptBox").classList.toggle("hide", !(p === "custom_edit" || p === "generate"));
@@ -362,6 +392,20 @@ function presetChanged() {
   $("tPrompt").placeholder = p === "generate" ? "A red bicycle against a white wall" : ($("tRef").files[0] ? "Keep image 1 exactly the same, but use the beard from image 2." : "Make the background light grey");
 }
 $("tPreset").onchange = presetChanged;
+$("tModel").onchange = () => {
+  if ($("tModel").value !== "flux2-klein-4b" && $("tPreset").value === "face_portrait") $("tPreset").value = "professional_portrait";
+  presetChanged();
+};
+let FAVS = [];
+$("tFav").onchange = () => {
+  const j = FAVS.find(x => x.id === $("tFav").value); $("tFav").value = "";
+  if (!j) return;
+  $("tPreset").value = j.preset; $("tModel").value = j.model;
+  presetChanged();
+  if (j.face && [...$("tFace").options].some(o => o.value === j.face)) $("tFace").value = j.face;
+  if (j.prompt) $("tPrompt").value = j.prompt;
+  $("tPrompt").focus();
+};
 function showPick(input, img) {
   const f = input.files[0];
   if (img.src) URL.revokeObjectURL(img.src);
@@ -373,8 +417,9 @@ $("tRef").onchange = () => showPick($("tRef"), $("tRefPreview"));
 $("tRefClear").onclick = () => { $("tRef").value = ""; showPick($("tRef"), $("tRefPreview")); };
 $("tGo").onclick = async () => {
   showErr($("tErr"));
-  const preset = $("tPreset").value, body = { preset, versions: $("tVersions").value };
-  if (preset !== "generate") {
+  const preset = $("tPreset").value, body = { preset, versions: $("tVersions").value, model: $("tModel").value, face: $("tFace").value };
+  if (preset === "face_portrait" && !body.face) return showErr($("tErr"), new Error("Choose a trained face. Train one in the Faces tab."));
+  if (!noPhoto(preset)) {
     const f = $("tFile").files[0]; if (!f) return showErr($("tErr"), new Error("Choose a photo first."));
     if (f.size > 10 * 1024 * 1024) return showErr($("tErr"), new Error("That photo is larger than 10 MB."));
     body.image = f;
@@ -404,17 +449,56 @@ async function useResult(j, input) {
   window.scrollTo({ top: 0, behavior: "smooth" });
   $("tPrompt").focus();
 }
+let FACES = [];
+async function loadTry() {
+  const f = await api("/faces"); FACES = f.faces;
+  const keep = $("tFace").value;
+  $("tFace").replaceChildren(h("option", { value: "" }, "None"),
+    ...FACES.filter(x => x.usable).map(x => h("option", { value: x.id }, x.name)));
+  if ([...$("tFace").options].some(o => o.value === keep)) $("tFace").value = keep;
+  await loadResults();
+}
+async function star(j) {
+  await api(`/try/${j.id}/star`, { method: "POST", body: form({ starred: !j.starred }) });
+  await loadResults();
+}
+function addToFace(j) {
+  if (!FACES.length) return notice("No face yet", h("p", {}, "Add a face in the Faces tab first."));
+  const pick = async face => {
+    $("dlg").close();
+    try { await api(`/faces/${face.id}/photos/from-result`, { method: "POST", body: form({ job_id: j.id }) });
+      notice("Added", h("p", {}, `This result is now one of ${face.name}'s training photos. Train the face again in the Faces tab to learn from it.`)); }
+    catch (e) { notice("Not added", h("p", {}, e.message)); }
+  };
+  const f = $("dlgForm");
+  f.replaceChildren(h("h2", {}, "Add to a face's training photos"),
+    h("p", {}, "Use results you like, a few at most: the model then learns this look. Too many generated pictures can make it learn the model's own mistakes."),
+    h("div", { class: "bar" }, ...FACES.map(face => h("button", { class: "btn", type: "button", onclick: () => pick(face) }, face.name)),
+      h("button", { class: "btn", value: "cancel" }, "Cancel")));
+  $("dlg").onclose = null; $("dlg").showModal();
+}
 async function loadResults() {
   const r = await api("/try");
+  if (!$("tModel").options.length) {
+    $("tModel").replaceChildren(...Object.entries(r.models).map(([k, v]) => h("option", { value: k }, v)));
+    $("tModel").value = r.default_model; presetChanged();
+  }
+  FAVS = r.jobs.filter(j => j.starred && j.result);
+  $("tFav").replaceChildren(h("option", { value: "" }, FAVS.length ? "Choose…" : "Star a result to keep it here"),
+    ...FAVS.map(j => h("option", { value: j.id }, `${PRESETS[j.preset] || j.preset}${j.face_name ? " · " + j.face_name : ""}${j.prompt ? ": " + j.prompt.slice(0, 50) : ""}`)));
   $("results").replaceChildren(...r.jobs.map(j => h("div", { class: "result" },
     j.result ? h("img", { src: j.result, alt: (PRESETS[j.preset] || j.preset) + " result", loading: "lazy" })
              : h("div", { class: "ph" }, j.status === "failed" ? "The model could not make this image." : "Working… this can take a few minutes."),
-    h("p", {}, pill(j.status), " ", h("span", {}, PRESETS[j.preset] || j.preset)),
+    h("p", {}, j.result ? h("button", { class: "star" + (j.starred ? " on" : ""), title: j.starred ? "Unstar" : "Star: keep as a favourite",
+        "aria-label": j.starred ? "Unstar" : "Star", onclick: () => star(j).catch(e => showErr($("tErr"), e)) }, j.starred ? "★" : "☆") : "",
+      pill(j.status), " ", h("span", {}, PRESETS[j.preset] || j.preset)),
+    h("p", { class: "mute" }, (r.models[j.model] || j.model).split(":")[0] + (j.face_name ? " · face: " + j.face_name : "")),
     h("p", { class: "mute" }, when(j.created_at)),
     h("p", { class: "bar" },
       j.result ? h("a", { class: "btn", href: j.result, download: `get-image-${j.id.slice(0, 8)}.png` }, "Download") : "",
       j.result ? h("button", { class: "btn", onclick: () => useResult(j, "tFile").catch(e => showErr($("tErr"), e)) }, "Edit this") : "",
       j.result ? h("button", { class: "btn", onclick: () => useResult(j, "tRef").catch(e => showErr($("tErr"), e)) }, "Use as image 2") : "",
+      j.result && j.starred ? h("button", { class: "btn", onclick: () => addToFace(j) }, "Add to face") : "",
       j.status !== "running" ? h("button", { class: "btn danger", onclick: async () => {
         if (await ask("Delete this result?", "The image is deleted from the Mac mini.", "Delete", true))
           api("/try/" + j.id, { method: "DELETE" }).then(loadResults).catch(e => notice("Not deleted", h("p", {}, e.message)));
@@ -527,6 +611,58 @@ $("pwGo").onclick = async () => {
 };
 
 presetChanged();
+
+// --- faces ------------------------------------------------------------------------------
+let facePoll = null;
+const FACE_STATUS = { new: "photos", queued: "waiting", training: "training", ready: "ready", failed: "failed" };
+async function loadFaces() {
+  const r = await api("/faces");
+  $("faces").replaceChildren(...r.faces.map(f => {
+    const n = f.photos.length, busy = f.status === "queued" || f.status === "training";
+    const input = h("input", { type: "file", multiple: true, accept: "image/jpeg,image/png,image/webp", class: "hide",
+      onchange: async () => {
+        const files = [...input.files]; if (!files.length) return;
+        const fd = new FormData(); files.forEach(x => fd.append("photos", x));
+        try { await api(`/faces/${f.id}/photos`, { method: "POST", body: fd }); } catch (e) { notice("Some photos were not added", h("p", {}, e.message)); }
+        loadFaces().catch(() => {});
+      } });
+    return h("div", { class: "card" },
+      h("h2", {}, f.name, " ", pill(FACE_STATUS[f.status] || f.status, f.status === "ready" ? "succeeded" : f.status === "failed" ? "failed" : "queued")),
+      f.status === "training" ? h("div", {}, h("div", { class: "meter" }, h("i", { style: `width:${Math.round(f.progress * 100)}%` })),
+        h("p", { class: "mute" }, `${Math.round(f.progress * 100)}% · image jobs wait until training finishes`)) : "",
+      f.status === "queued" ? h("p", { class: "mute" }, r.jobs_waiting ? `Starts after ${r.jobs_waiting} image job(s) finish.` : "Starting…") : "",
+      f.error ? h("p", { class: "err" }, f.error) : "",
+      f.usable ? h("p", { class: "mute" }, `Trained ${when(f.trained_at)}. In Try it, pick this face with FLUX.2 Klein 4B.`) : "",
+      h("p", { class: "mute" }, `${n} photo${n === 1 ? "" : "s"}${n < r.min_photos ? ` · add at least ${r.min_photos - n} more to train` : ""}`),
+      h("div", { class: "thumbs" }, ...f.photos.map(p => h("figure", {},
+        h("img", { src: `/admin/api/faces/${f.id}/photos/${p}`, alt: "Training photo", loading: "lazy" }),
+        busy ? "" : h("button", { title: "Remove photo", "aria-label": "Remove photo", onclick: () =>
+          api(`/faces/${f.id}/photos/${p}`, { method: "DELETE" }).then(loadFaces).catch(e => notice("Not removed", h("p", {}, e.message))) }, "×")))),
+      input,
+      h("div", { class: "bar" },
+        busy ? "" : h("button", { class: "btn", onclick: () => input.click() }, "Add photos"),
+        busy ? "" : h("button", { class: "btn primary", disabled: n < r.min_photos, onclick: async () => {
+          if (!await ask(f.usable ? "Train again?" : "Start training?", `Training uses all ${n} photos, takes several hours and holds up image jobs until it finishes.${f.usable ? " The current trained face keeps working until the new one is ready." : ""}`, "Start training")) return;
+          api(`/faces/${f.id}/train`, { method: "POST" }).then(loadFaces).catch(e => notice("Not started", h("p", {}, e.message)));
+        } }, f.usable ? "Train again" : "Train"),
+        busy ? h("button", { class: "btn", onclick: async () => {
+          if (await ask("Stop training?", "The progress so far is lost.", "Stop", true))
+            api(`/faces/${f.id}/stop`, { method: "POST" }).then(loadFaces).catch(e => notice("Not stopped", h("p", {}, e.message)));
+        } }, "Stop") : "",
+        busy ? "" : h("button", { class: "btn danger", onclick: async () => {
+          if (await ask(`Delete ${f.name}?`, "Deletes the photos and the trained face from the Mac mini.", "Delete", true))
+            api(`/faces/${f.id}`, { method: "DELETE" }).then(loadFaces).catch(e => notice("Not deleted", h("p", {}, e.message)));
+        } }, "Delete")));
+  }));
+  if (!r.faces.length) $("faces").append(h("p", { class: "mute" }, "No faces yet."));
+  clearTimeout(facePoll);
+  if (tab === "faces" && r.faces.some(f => f.status === "queued" || f.status === "training")) facePoll = setTimeout(() => loadFaces().catch(() => {}), 30000);
+}
+$("fAdd").onclick = async () => {
+  showErr($("fErr"));
+  try { await api("/faces", { method: "POST", body: form({ name: $("fName").value }) }); $("fName").value = ""; await loadFaces(); }
+  catch (e) { showErr($("fErr"), e); }
+};
 setInterval(() => { if (tab === "overview" && me.role && !document.hidden) loadOverview().catch(() => {}); }, 15000);
 loadMe().then(ok => show(ok));
 </script>

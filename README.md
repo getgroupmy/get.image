@@ -47,6 +47,14 @@ Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloud
 
 `https://image.getcdn.link/admin` is the admin console, laid out like the get.sms console: Overview, Apps (create and revoke API keys, usage, example calls), Try it (make an image from the browser; custom edits can take a second image to copy from, e.g. "use the beard from image 2"), Jobs (status only, never prompts or images), Users, Audit, Changelog (update get.image from the page) and Account (change your password).
 
+### Models, favourites and faces
+
+Try it can run two models. **FLUX.2 Klein 4B** (default, Apache 2.0) is fast and can use a trained face. **FLUX 3 Image Klein** is newer and sharper, takes several minutes per image, needs about 20 GB of downloads on first use and runs at 6-bit (`GET_IMAGE_FLUX3_QUANTIZE`) so it fits a 24 GB Mac. Its weights are under the FLUX Kommunity License: commercial use only below US$5M yearly revenue. `GET_IMAGE_MODEL` picks the model the API uses.
+
+Star the results you like: they become favourites in Try it (preset, model, face and your instructions), so a good recipe can be reused.
+
+The model does not learn from use by itself. To make it keep a person's real face, use the **Faces** tab: add 15–30 real photos of the person (only yourself, or someone who agreed), then Train. get.image runs `mflux-train` on the Mac mini to make a LoRA add-on for FLUX.2 Klein (trained on `flux2-klein-base-4b`, about 8 GB more to download; `GET_IMAGE_TRAIN_STEPS` defaults to 1000). It runs when no image job is waiting and takes several hours; image jobs started meanwhile wait. If training fails on memory, lower `GET_IMAGE_TRAIN_RESOLUTION` (default 768) to 512; `train.log` sits in the face's folder under `GET_IMAGE_DATA/faces/`. Then choose the face in Try it, for example with "Portrait from a trained face", which needs no photo. A few starred results can be added to a face's photos and the face trained again, so it learns the look you picked. Face photos and the trained add-on stay on the Mac mini until the face is deleted; they are never committed.
+
 Two layers of sign-in, as on get.sms: Cloudflare Access (application "get.image console", policy "GET.route admins") guards the path, and the service also verifies the Access login token itself; then console users sign in with a username and password. Roles: owner (everything, including users and updates), admin (everything except users and updates), operator (Try it and jobs), auditor (read only). Passwords are stored as scrypt hashes; sessions are signed cookies (12 hours, or 30 days with "Keep me signed in").
 
 Create the first owner, or reset anyone's password, on the Mac mini:

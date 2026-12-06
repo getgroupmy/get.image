@@ -40,6 +40,33 @@ PRESETS = {
 # person's detail than 4-bit; the 4B model fits in memory either way on a 24 GB Mac mini.
 QUANTIZE = os.environ.get("GET_IMAGE_QUANTIZE", "8")
 STEPS = os.environ.get("GET_IMAGE_STEPS", "4")
+# Models get.image can run. FLUX.2 Klein 4B is fast and can be trained on a face; FLUX 3 Image Klein is newer and
+# sharper but about four times slower, cannot be trained in mflux, and its licence limits commercial use
+# (FLUX Kommunity License: fine below US$5M yearly revenue). q8 FLUX 3 peaks near 23 GB, so it defaults to q6.
+MODELS = {
+    "flux2-klein-4b": {"label": "FLUX.2 Klein 4B: fast, can use a trained face", "edit": "mflux-generate-flux2-edit",
+                       "generate": "mflux-generate-flux2", "steps": STEPS, "quantize": QUANTIZE, "faces": True},
+    "flux3-image-klein": {"label": "FLUX 3 Klein: newer and sharper, about 4x slower", "edit": "mflux-generate-flux3-edit",
+                          "generate": "mflux-generate-flux3", "steps": os.environ.get("GET_IMAGE_FLUX3_STEPS", "16"),
+                          "quantize": os.environ.get("GET_IMAGE_FLUX3_QUANTIZE", "6"), "faces": False},
+}
+DEFAULT_MODEL = os.environ.get("GET_IMAGE_MODEL", "flux2-klein-4b")
+if DEFAULT_MODEL not in MODELS:
+    DEFAULT_MODEL = "flux2-klein-4b"
+# FLUX 3 follows prompts written as a caption of the finished picture better than instructions.
+FLUX3_PORTRAIT = ("A studio headshot photograph of the same person as in the reference image, with the same face, hair "
+                  "and beard, facing the camera straight on, eyes open and looking into the lens, neutral expression, "
+                  "black collared shirt, plain white background, soft even front lighting.")
+# Face training (LoRA) settings. Training runs on the base (undistilled) model; the result is used with the 4B model.
+TRAIN_MODEL = os.environ.get("GET_IMAGE_TRAIN_MODEL", "flux2-klein-base-4b")
+TRAIN_STEPS = int(os.environ.get("GET_IMAGE_TRAIN_STEPS", "1000"))
+TRAIN_RESOLUTION = int(os.environ.get("GET_IMAGE_TRAIN_RESOLUTION", "768"))
+TRAIN_HOURS = float(os.environ.get("GET_IMAGE_TRAIN_HOURS", "14"))
+LORA_SCALE = os.environ.get("GET_IMAGE_LORA_SCALE", "1.0")
+MIN_FACE_PHOTOS, MAX_FACE_PHOTOS = 10, 60
+FACE_PORTRAIT = ("Studio headshot photo of {token}: facing the camera straight on, eyes open and looking into the lens, "
+                 "neutral expression, plain white background, soft even front lighting, black collared shirt.")
+TRAIN_CANCEL = threading.Event()
 PORTRAIT_SIZE = (896, 1152)  # 7:9, like a 35x45 mm photo
 SQUARE_SIZE = (1024, 1024)
 STOP = threading.Event()
@@ -114,6 +141,17 @@ def initialize():
     # Jobs cut off by a crash or restart must not leave user uploads on disk.
     for job_id in interrupted:
         shutil.rmtree(path_for(job_id), ignore_errors=True)
+    with db() as c:
+        cut = [r["id"] for r in c.execute("SELECT id FROM faces WHERE status='training'")]
+        c.execute("UPDATE faces SET status='failed', error='Training was cut off by a restart' WHERE status='training'")
+    for face_id in cut:
+        shutil.rmtree(face_dir(face_id) / "train", ignore_errors=True)
+
+def add_columns(c, table, columns):
+    have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+    for name, decl in columns.items():
+        if name not in have:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
 def setup_storage():
     """Create the data folder and tables. Safe while the service runs (used by the add-user command)."""
@@ -127,6 +165,10 @@ def setup_storage():
         # One line per job, kept after the job and its image are deleted. No prompt or image.
         c.execute("CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, finished REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, action TEXT NOT NULL, target TEXT, by TEXT, origin TEXT)")
+        add_columns(c, "jobs", {"seed": "INTEGER", "model": "TEXT", "face": "TEXT", "recipe": "TEXT",
+                                "starred": "INTEGER NOT NULL DEFAULT 0"})
+        # Faces trained from a console user's own photos. Photos and the trained add-on stay on this Mac.
+        c.execute("CREATE TABLE IF NOT EXISTS faces (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, trained REAL, progress REAL NOT NULL DEFAULT 0, error TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL, created REAL NOT NULL, last_login REAL)")
     key_file = ROOT / "session.key"
     if not key_file.exists():
@@ -239,41 +281,71 @@ def claim():
             c.execute("UPDATE usage SET status='running' WHERE job_id=?", (row["id"],))
         return row
 
-def run_model(cmd, cwd):
-    """Run the model CLI, stopping it if the service shuts down."""
+def run_model(cmd, cwd, timeout=900, cancel=None, tick=None, log=None):
+    """Run the model CLI, stopping it if the service shuts down, the time runs out or cancel is set."""
     global CURRENT
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    out = open(log, "ab") if log else subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=out, stderr=subprocess.STDOUT if log else subprocess.DEVNULL)
+    finally:
+        if log:
+            out.close()
     CURRENT = proc
     try:
-        deadline = time.monotonic() + 900
+        deadline = time.monotonic() + timeout
+        next_tick = time.monotonic() + 30
         while proc.poll() is None:
-            if STOP.is_set() or time.monotonic() > deadline:
+            if STOP.is_set() or time.monotonic() > deadline or (cancel is not None and cancel.is_set()):
                 proc.kill()
                 proc.wait()
                 raise RuntimeError("Model run interrupted")
+            if tick and time.monotonic() > next_tick:
+                tick()
+                next_tick = time.monotonic() + 30
             STOP.wait(0.5)
     finally:
         CURRENT = None
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
 
+def job_prompt(row, model, face):
+    """The prompt the model sees: preset text for the model, plus the trained face's name if one is used."""
+    preset, prompt = row["preset"], row["prompt"]
+    if preset == "face_portrait":
+        return FACE_PORTRAIT.format(token=face["token"])
+    if preset == "professional_portrait" and model == "flux3-image-klein" and not os.environ.get("GET_IMAGE_PORTRAIT_PROMPT"):
+        prompt = FLUX3_PORTRAIT
+    if face is not None:
+        prompt += f" The person is {face['token']}."
+    return prompt
+
 def run_job(row):
     directory = path_for(row["id"])
-    editing = row["preset"] != "generate"
-    exe = "mflux-generate-flux2-edit" if editing else "mflux-generate-flux2"
-    width, height = PORTRAIT_SIZE if row["preset"] == "professional_portrait" else SQUARE_SIZE
-    cmd = [exe, "--model", "flux2-klein-4b", "--quantize", QUANTIZE, "--steps", STEPS,
-           "--seed", str(secrets.randbelow(2**31)), "--prompt=" + row["prompt"],
+    model = row["model"] or DEFAULT_MODEL
+    spec = MODELS[model]
+    face = None
+    if row["face"]:
+        with db() as c:
+            face = c.execute("SELECT * FROM faces WHERE id=?", (row["face"],)).fetchone()
+        if face is None or not (face_dir(face["id"]) / "lora.safetensors").exists():
+            raise RuntimeError("The face is no longer trained")
+    editing = row["preset"] not in ("generate", "face_portrait")
+    width, height = PORTRAIT_SIZE if row["preset"] in ("professional_portrait", "face_portrait") else SQUARE_SIZE
+    seed = row["seed"] if row["seed"] is not None else secrets.randbelow(2**31)
+    cmd = [spec["edit"] if editing else spec["generate"], "--model", model, "--quantize", spec["quantize"],
+           "--steps", spec["steps"], "--seed", str(seed), "--prompt=" + job_prompt(row, model, face),
            "--width", str(width), "--height", str(height),
            "--low-ram", "--no-exif", "--output", str(directory / "raw.png")]
+    if face is not None:
+        cmd.extend(["--lora", str(face_dir(face["id"]) / "lora.safetensors"), LORA_SCALE])
     if editing:
         cmd.extend(["--image-paths", str(directory / "input.png")])
         if (directory / "ref.png").exists():
             cmd.append(str(directory / "ref.png"))
-    run_model(cmd, directory)
+    run_model(cmd, directory, timeout=1800 if model == "flux3-image-klein" else 900)
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
-        if row["preset"] == "professional_portrait":
+        if row["preset"] in ("professional_portrait", "face_portrait"):
             out = ImageOps.fit(out, PORTRAIT_SIZE, method=Image.Resampling.LANCZOS)
         out.save(directory / "output.png", format="PNG")
     # Discard the raw model output and original upload after processing.
@@ -281,11 +353,95 @@ def run_job(row):
     (directory / "input.png").unlink(missing_ok=True)
     (directory / "ref.png").unlink(missing_ok=True)
 
+# --- face training --------------------------------------------------------------------
+
+def face_dir(face_id):
+    return ROOT / "faces" / face_id
+
+def face_photos(face_id):
+    data = face_dir(face_id) / "data"
+    return sorted(p.stem for p in data.glob("*.png")) if data.exists() else []
+
+def claim_training():
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT * FROM faces WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+        if row:
+            c.execute("UPDATE faces SET status='training', progress=0, error=NULL WHERE id=?", (row["id"],))
+        return row
+
+def training_config(face_id, photos):
+    """An mflux-train config for a LoRA on FLUX.2 Klein 4B (5 double and 20 single blocks)."""
+    directory = face_dir(face_id)
+    epochs = 10 * max(1, -(-TRAIN_STEPS // (10 * photos)))  # a multiple of 10, so the 10th checkpoint is the last step
+    total = epochs * photos
+    def target(path, end):
+        return {"module_path": path, "blocks": {"start": 0, "end": end}, "rank": 16}
+    double = ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out", "attn.add_q_proj", "attn.add_k_proj",
+              "attn.add_v_proj", "attn.to_add_out", "ff.linear_in", "ff.linear_out", "ff_context.linear_in",
+              "ff_context.linear_out"]
+    return total, {
+        "model": TRAIN_MODEL, "data": str(directory / "data"), "seed": 42, "steps": 40, "guidance": 1.0,
+        "quantize": 8, "low_ram": True, "gradient_checkpointing": True, "max_resolution": TRAIN_RESOLUTION,
+        "training_loop": {"num_epochs": epochs, "batch_size": 1, "timestep_low": 0, "timestep_high": 40},
+        "optimizer": {"name": "AdamW", "learning_rate": 1e-4},
+        "checkpoint": {"output_path": str(directory / "train"), "save_frequency": total // 10},
+        "lora_layers": {"targets": [target(f"transformer_blocks.{{block}}.{m}", 5) for m in double] + [
+            target("single_transformer_blocks.{block}.attn.to_qkv_mlp_proj", 20),
+            target("single_transformer_blocks.{block}.attn.to_out", 20)]},
+    }
+
+def latest_checkpoint(face_id):
+    found = sorted(face_dir(face_id).joinpath("train").rglob("*_checkpoint.zip"))
+    return found[-1] if found else None
+
+def run_training(face):
+    import zipfile
+    face_id = face["id"]
+    directory = face_dir(face_id)
+    shutil.rmtree(directory / "train", ignore_errors=True)
+    photos = len(face_photos(face_id))
+    total, config = training_config(face_id, photos)
+    (directory / "train.json").write_text(json.dumps(config, indent=1))
+    def tick():
+        latest = latest_checkpoint(face_id)
+        if latest:
+            done = int(latest.name.split("_")[0])
+            with db() as c:
+                c.execute("UPDATE faces SET progress=? WHERE id=?", (min(done / total, 0.99), face_id))
+    TRAIN_CANCEL.clear()
+    try:
+        run_model(["mflux-train", "--config", str(directory / "train.json")], directory,
+                  timeout=TRAIN_HOURS * 3600, cancel=TRAIN_CANCEL, tick=tick, log=directory / "train.log")
+        latest = latest_checkpoint(face_id)
+        if latest is None:
+            raise RuntimeError("Training made no checkpoint")
+        with zipfile.ZipFile(latest) as z:
+            name = next(n for n in z.namelist() if n.endswith("_adapter.safetensors"))
+            with z.open(name) as src, open(directory / "lora.new", "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        os.replace(directory / "lora.new", directory / "lora.safetensors")
+        with db() as c:
+            c.execute("UPDATE faces SET status='ready', progress=1, trained=?, error=NULL WHERE id=?", (time.time(), face_id))
+    except Exception as e:  # noqa: BLE001 - any failure is reported on the face
+        error = "Stopped" if TRAIN_CANCEL.is_set() else (
+            "Training did not finish. The Mac may have run out of memory; see train.log on the Mac mini."
+            if not isinstance(e, StopIteration) else "Training made no add-on")
+        with db() as c:
+            c.execute("UPDATE faces SET status='failed', error=? WHERE id=?", (error, face_id))
+    finally:
+        shutil.rmtree(directory / "train", ignore_errors=True)
+        (directory / "lora.new").unlink(missing_ok=True)
+
 def worker():
     while not STOP.is_set():
         row = claim()
         if not row:
-            STOP.wait(1)
+            face = claim_training()
+            if face:
+                run_training(face)
+            else:
+                STOP.wait(1)
             continue
         status = "succeeded"
         try:
@@ -314,7 +470,8 @@ app = FastAPI(title="GET.IMAGE", version="0.1.0", lifespan=lifespan)
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")), "model": "flux2-klein-4b"}
+    return {"status": "ok", "model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")), "model": DEFAULT_MODEL,
+            "models": list(MODELS)}
 
 def get_owned(job_id, application):
     with db() as c:
@@ -361,17 +518,26 @@ def save_upload(upload, target):
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
         raise HTTPException(400, "Invalid or unsupported image")
 
-def create_job(application, preset, prompt, image, reference=None):
-    """reference: an optional second image the instructions can refer to (custom edits only)."""
-    if preset not in (*PRESETS, "custom_edit", "generate"):
-        raise HTTPException(400, "Unknown preset")
+def create_job(application, preset, prompt, image, reference=None, model=None, face=None):
+    """reference: an optional second image the instructions can refer to (custom edits only).
+    model and face (a trained face row) are console options; the public API uses the default model."""
+    model = model or DEFAULT_MODEL
+    if model not in MODELS:
+        raise HTTPException(400, "Unknown model")
+    if preset not in (*PRESETS, "custom_edit", "generate") and not (preset == "face_portrait" and face is not None):
+        raise HTTPException(400, "Unknown preset" if preset != "face_portrait" else "Choose a trained face")
+    if face is not None and not MODELS[model]["faces"]:
+        raise HTTPException(400, "Trained faces work only with FLUX.2 Klein 4B")
     if len(prompt) > 1500:
         raise HTTPException(400, "Prompt too long")
+    recipe = prompt.strip() if preset in ("custom_edit", "generate") else ""
     if preset in PRESETS:
         prompt = PRESETS[preset]
+    elif preset == "face_portrait":
+        prompt = ""
     elif not prompt.strip():
         raise HTTPException(400, "Prompt required")
-    if (preset == "generate") != (image is None):
+    if (preset in ("generate", "face_portrait")) != (image is None):
         raise HTTPException(400, "An input image is required only for editing")
     if reference is not None and preset != "custom_edit":
         raise HTTPException(400, "A reference image works only with your own instructions")
@@ -392,7 +558,11 @@ def create_job(application, preset, prompt, image, reference=None):
             if active_jobs(application, c) >= MAX_ACTIVE_JOBS:
                 raise HTTPException(429, "Application queue full")
             now = time.time()
-            c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", (job_id, application, preset, prompt, "queued", now))
+            c.execute("INSERT INTO jobs (id, owner, preset, prompt, status, created, seed, model, face, recipe) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                      (job_id, application, preset, prompt, "queued", now, secrets.randbelow(2**31), model,
+                       face["id"] if face is not None else None,
+                       recipe if application.startswith(CONSOLE_PREFIX) else None))
             c.execute("INSERT INTO usage (job_id, owner, preset, status, created) VALUES (?,?,?,?,?)",
                       (job_id, application, preset, "queued", now))
     except Exception:
@@ -597,14 +767,19 @@ def console_audit(user: dict = Depends(need("audit.view"))):
 def console_try_list(user: dict = Depends(need("try.use"))):
     with db() as c:
         rows = c.execute("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 30", (try_owner(user),)).fetchall()
+        faces = {f["id"]: f["name"] for f in c.execute("SELECT id, name FROM faces WHERE owner=?", (try_owner(user),))}
     return {"jobs": [{**public_job(r), "created_at": iso(r["created"]),
-                      "result": f"/admin/api/try/{r['id']}/image" if r["status"] == "succeeded" else None}
-                     for r in rows]}
+                      "result": f"/admin/api/try/{r['id']}/image" if r["status"] == "succeeded" else None,
+                      "model": r["model"] or DEFAULT_MODEL, "face": r["face"], "face_name": faces.get(r["face"]),
+                      "prompt": r["recipe"] or "", "starred": bool(r["starred"])}
+                     for r in rows],
+            "models": {k: v["label"] + ("" if shutil.which(v["edit"]) else " (not installed on this Mac)")
+                       for k, v in MODELS.items()}, "default_model": DEFAULT_MODEL}
 
 @admin.post("/api/try", status_code=202, dependencies=changes)
 def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""), versions: int = Form(1),
                 image: UploadFile | None = File(None), reference: UploadFile | None = File(None),
-                user: dict = Depends(need("try.use"))):
+                model: str = Form(""), face: str = Form(""), user: dict = Depends(need("try.use"))):
     """Start 1-4 versions of the same request. Each gets its own random seed, so they differ.
     reference is an optional second image, e.g. "use the beard from image 2"."""
     if not 1 <= versions <= 4:
@@ -617,11 +792,17 @@ def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""), versi
         finally:
             upload.file.close()
     raw, ref = read(image), read(reference)
+    face_row = None
+    if face:
+        with db() as c:
+            face_row = c.execute("SELECT * FROM faces WHERE id=? AND owner=?", (face, try_owner(user))).fetchone()
+        if face_row is None or not (face_dir(face) / "lora.safetensors").exists():
+            raise HTTPException(400, "That face is not trained yet")
     copy = lambda data: SimpleNamespace(file=io.BytesIO(data)) if data is not None else None
     started = []
     for _ in range(versions):
         try:
-            started.append(create_job(try_owner(user), preset, prompt, copy(raw), copy(ref)))
+            started.append(create_job(try_owner(user), preset, prompt, copy(raw), copy(ref), model or None, face_row))
         except HTTPException:
             if not started:
                 raise
@@ -632,9 +813,147 @@ def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""), versi
 def console_try_image(job_id: str, user: dict = Depends(need("try.use"))):
     return result_file(job_id, try_owner(user))
 
+@admin.post("/api/try/{job_id}/star", dependencies=changes)
+def console_try_star(job_id: str, starred: bool = Form(...), user: dict = Depends(need("try.use"))):
+    """Star the versions you like; starred ones become favourites you can start from again."""
+    get_owned(job_id, try_owner(user))
+    with db() as c:
+        c.execute("UPDATE jobs SET starred=? WHERE id=?", (int(starred), job_id))
+    return {"starred": starred}
+
 @admin.delete("/api/try/{job_id}", status_code=204, dependencies=changes)
 def console_try_delete(job_id: str, user: dict = Depends(need("try.use"))):
     delete_job(job_id, try_owner(user))
+
+# --- faces: teach the model a person from their own photos ---
+
+def owned_face(face_id, user):
+    with db() as c:
+        row = c.execute("SELECT * FROM faces WHERE id=? AND owner=?", (face_id, try_owner(user))).fetchone()
+    if not row:
+        raise HTTPException(404, "Face not found")
+    return row
+
+def face_info(row):
+    return {"id": row["id"], "name": row["name"], "status": row["status"], "progress": row["progress"],
+            "error": row["error"], "created_at": iso(row["created"]), "trained_at": iso(row["trained"]),
+            "usable": (face_dir(row["id"]) / "lora.safetensors").exists(), "photos": face_photos(row["id"])}
+
+@admin.get("/api/faces")
+def console_faces(user: dict = Depends(need("try.use"))):
+    with db() as c:
+        rows = c.execute("SELECT * FROM faces WHERE owner=? ORDER BY created", (try_owner(user),)).fetchall()
+        waiting = c.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+    return {"faces": [face_info(r) for r in rows], "min_photos": MIN_FACE_PHOTOS, "max_photos": MAX_FACE_PHOTOS,
+            "train_steps": TRAIN_STEPS, "jobs_waiting": waiting}
+
+@admin.post("/api/faces", status_code=201, dependencies=changes)
+def console_face_create(request: Request, name: str = Form(...), user: dict = Depends(need("try.use"))):
+    name = name.strip()
+    if not 1 <= len(name) <= 40:
+        raise HTTPException(400, "Give the face a name of up to 40 characters")
+    face_id = uuid.uuid4().hex
+    # A made-up word the model learns to mean this person; it must not be a real word.
+    token = "zq" + "".join(secrets.choice("bcdfghjkmnpqrstvwxz") for _ in range(5))
+    (face_dir(face_id) / "data").mkdir(mode=0o700, parents=True)
+    with db() as c:
+        c.execute("INSERT INTO faces (id, owner, name, token, status, created) VALUES (?,?,?,?,?,?)",
+                  (face_id, try_owner(user), name, token, "new", time.time()))
+    audit("face.created", f"{face_id[:8]} {name}", user["username"], request)
+    return face_info(owned_face(face_id, user))
+
+def add_face_photo(face_id, token, source, caption):
+    if len(face_photos(face_id)) >= MAX_FACE_PHOTOS:
+        raise HTTPException(400, f"A face can have up to {MAX_FACE_PHOTOS} photos")
+    stem = uuid.uuid4().hex[:12]
+    data = face_dir(face_id) / "data"
+    if isinstance(source, Path):
+        with Image.open(source) as im:
+            im.convert("RGB").save(data / f"{stem}.png", format="PNG")
+    else:
+        save_upload(source, data / f"{stem}.png")
+    (data / f"{stem}.txt").write_text(caption.format(token=token))
+    return stem
+
+@admin.post("/api/faces/{face_id}/photos", dependencies=changes)
+def console_face_photos(face_id: str, photos: list[UploadFile] = File(...), user: dict = Depends(need("try.use"))):
+    face = owned_face(face_id, user)
+    if face["status"] == "training":
+        raise HTTPException(409, "Wait for training to finish")
+    added = 0
+    try:
+        for photo in photos:
+            add_face_photo(face_id, face["token"], photo, "a photo of {token}")
+            added += 1
+    finally:
+        for photo in photos:
+            photo.file.close()
+    return {"added": added, "photos": face_photos(face_id)}
+
+@admin.post("/api/faces/{face_id}/photos/from-result", dependencies=changes)
+def console_face_from_result(face_id: str, job_id: str = Form(...), user: dict = Depends(need("try.use"))):
+    """Add one of your results to the face's photos, so the next training learns the look you picked."""
+    face = owned_face(face_id, user)
+    if face["status"] == "training":
+        raise HTTPException(409, "Wait for training to finish")
+    job = get_owned(job_id, try_owner(user))
+    if job["status"] != "succeeded":
+        raise HTTPException(409, "That result is not ready")
+    add_face_photo(face_id, face["token"], path_for(job_id) / "output.png",
+                   "a studio headshot photo of {token}, plain white background")
+    return {"photos": face_photos(face_id)}
+
+@admin.get("/api/faces/{face_id}/photos/{photo}")
+def console_face_photo(face_id: str, photo: str, user: dict = Depends(need("try.use"))):
+    owned_face(face_id, user)
+    if photo not in face_photos(face_id):
+        raise HTTPException(404, "Photo not found")
+    return FileResponse(face_dir(face_id) / "data" / f"{photo}.png", media_type="image/png",
+                        headers={"Cache-Control": "private, no-store"})
+
+@admin.delete("/api/faces/{face_id}/photos/{photo}", status_code=204, dependencies=changes)
+def console_face_photo_delete(face_id: str, photo: str, user: dict = Depends(need("try.use"))):
+    face = owned_face(face_id, user)
+    if face["status"] == "training":
+        raise HTTPException(409, "Wait for training to finish")
+    if photo not in face_photos(face_id):
+        raise HTTPException(404, "Photo not found")
+    for ext in ("png", "txt"):
+        (face_dir(face_id) / "data" / f"{photo}.{ext}").unlink(missing_ok=True)
+
+@admin.post("/api/faces/{face_id}/train", dependencies=changes)
+def console_face_train(face_id: str, request: Request, user: dict = Depends(need("try.use"))):
+    face = owned_face(face_id, user)
+    if face["status"] in ("queued", "training"):
+        raise HTTPException(409, "Already training")
+    if len(face_photos(face_id)) < MIN_FACE_PHOTOS:
+        raise HTTPException(400, f"Add at least {MIN_FACE_PHOTOS} photos first")
+    if not shutil.which("mflux-train"):
+        raise HTTPException(503, "mflux-train is not installed on this Mac")
+    with db() as c:
+        c.execute("UPDATE faces SET status='queued', progress=0, error=NULL WHERE id=?", (face_id,))
+    audit("face.training_started", f"{face_id[:8]} {face['name']}", user["username"], request)
+    return face_info(owned_face(face_id, user))
+
+@admin.post("/api/faces/{face_id}/stop", dependencies=changes)
+def console_face_stop(face_id: str, user: dict = Depends(need("try.use"))):
+    face = owned_face(face_id, user)
+    if face["status"] == "training":
+        TRAIN_CANCEL.set()
+    elif face["status"] == "queued":
+        with db() as c:
+            c.execute("UPDATE faces SET status='failed', error='Stopped' WHERE id=? AND status='queued'", (face_id,))
+    return face_info(owned_face(face_id, user))
+
+@admin.delete("/api/faces/{face_id}", status_code=204, dependencies=changes)
+def console_face_delete(face_id: str, request: Request, user: dict = Depends(need("try.use"))):
+    face = owned_face(face_id, user)
+    if face["status"] == "training":
+        raise HTTPException(409, "Stop training first")
+    with db() as c:
+        c.execute("DELETE FROM faces WHERE id=?", (face_id,))
+    shutil.rmtree(face_dir(face_id), ignore_errors=True)
+    audit("face.deleted", f"{face_id[:8]} {face['name']}", user["username"], request)
 
 # --- console users ---
 

@@ -18,7 +18,8 @@ cd "$REPO"
 .venv/bin/pip install -q --upgrade pip
 .venv/bin/pip install -q -r requirements.txt
 export PATH="$HOME/.local/bin:$PATH"
-command -v mflux-generate-flux2-edit >/dev/null || uv tool install mflux
+# 0.24 or later: FLUX 3 Klein and FLUX.2 face training. Re-running setup upgrades an older copy.
+uv tool install --upgrade "mflux>=0.24"
 
 mkdir -p "$ENV_DIR" "$LOG_DIR"; chmod 700 "$ENV_DIR"
 if [ ! -f "$ENV_DIR/env" ]; then

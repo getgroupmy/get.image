@@ -1,5 +1,6 @@
 import io
 import json
+import zipfile
 import sqlite3
 import threading
 import time
@@ -28,8 +29,15 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "ROOT", tmp_path)
     calls = []
 
-    def fake_model(cmd, cwd):
+    def fake_model(cmd, cwd, **kw):
         calls.append(cmd)
+        if cmd[0] == "mflux-train":
+            config = json.loads(Path(cmd[2]).read_text())
+            out = Path(config["checkpoint"]["output_path"])
+            out.mkdir(parents=True)
+            with zipfile.ZipFile(out / "0000100_checkpoint.zip", "w") as z:
+                z.writestr("0000100_adapter.safetensors", b"lora")
+            return
         output = Path(cmd[cmd.index("--output") + 1])
         Image.new("RGB", (768, 992), "white").save(output)
 
@@ -501,3 +509,82 @@ def test_try_it_reference_image(console):
         assert [p.rsplit("/", 1)[-1] for p in paths] == ["input.png", "ref.png"]
         job_dir = service.path_for(jobs[0]["id"])
         assert not (job_dir / "ref.png").exists() and not (job_dir / "input.png").exists()
+
+
+def wait_try(client, count=None):
+    for _ in range(200):
+        jobs = client.get("/admin/api/try").json()["jobs"]
+        if jobs and all(j["status"] in ("succeeded", "failed") for j in jobs):
+            return jobs
+        time.sleep(0.05)
+    raise AssertionError("jobs did not finish")
+
+
+def test_try_it_model_choice_and_stars(console):
+    with console_client() as client:
+        login(client, "kabeer")
+        assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x", "model": "nope"}).status_code == 400
+        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "professional_portrait", "model": "flux3-image-klein"},
+                        files={"image": ("a.png", png(), "image/png")})
+        assert r.status_code == 202
+        jobs = wait_try(client)
+        _, calls = console
+        cmd = calls[-1]
+        assert cmd[0] == "mflux-generate-flux3-edit" and cmd[cmd.index("--model") + 1] == "flux3-image-klein"
+        assert cmd[cmd.index("--steps") + 1] == "16"
+        assert "reference image" in next(a for a in cmd if a.startswith("--prompt="))
+        assert jobs[0]["model"] == "flux3-image-klein" and jobs[0]["starred"] is False
+        client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "a red bicycle"})
+        jobs = wait_try(client)
+        mine = next(j for j in jobs if j["preset"] == "generate")
+        assert mine["prompt"] == "a red bicycle"  # kept so a favourite can be reused
+        assert client.post(f"/admin/api/try/{mine['id']}/star", headers=CHANGE, data={"starred": "true"}).status_code == 200
+        assert next(j for j in client.get("/admin/api/try").json()["jobs"] if j["id"] == mine["id"])["starred"] is True
+
+
+def test_face_training_and_use(console, monkeypatch):
+    monkeypatch.setattr(service.shutil, "which", lambda name: "/usr/bin/" + name)
+    with console_client() as client:
+        login(client, "kabeer")
+        face = client.post("/admin/api/faces", headers=CHANGE, data={"name": "Me"}).json()
+        fid = face["id"]
+        assert client.post(f"/admin/api/faces/{fid}/train", headers=CHANGE).status_code == 400  # no photos yet
+        files = [("photos", (f"{i}.png", png(), "image/png")) for i in range(10)]
+        r = client.post(f"/admin/api/faces/{fid}/photos", headers=CHANGE, files=files)
+        assert r.status_code == 200 and len(r.json()["photos"]) == 10
+        photo = r.json()["photos"][0]
+        assert client.get(f"/admin/api/faces/{fid}/photos/{photo}").status_code == 200
+        caption = (service.face_dir(fid) / "data" / f"{photo}.txt").read_text()
+        assert caption.startswith("a photo of zq")
+        # Not trained yet, so it cannot be used.
+        assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "face_portrait", "face": fid}).status_code == 400
+        assert client.post(f"/admin/api/faces/{fid}/train", headers=CHANGE).status_code == 200
+        for _ in range(200):
+            face = next(f for f in client.get("/admin/api/faces").json()["faces"] if f["id"] == fid)
+            if face["status"] in ("ready", "failed"):
+                break
+            time.sleep(0.05)
+        assert face["status"] == "ready" and face["usable"], face
+        _, calls = console
+        config = json.loads(Path(calls[-1][2]).read_text())
+        # 10 photos: ten checkpoints, the last one at the final step
+        assert config["model"] == "flux2-klein-base-4b"
+        assert config["checkpoint"]["save_frequency"] * 10 == config["training_loop"]["num_epochs"] * 10
+        assert not (service.face_dir(fid) / "train").exists()
+        # A portrait from the trained face alone, no photo needed.
+        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "face_portrait", "face": fid})
+        assert r.status_code == 202, r.text
+        jobs = wait_try(client)
+        assert jobs[0]["status"] == "succeeded" and jobs[0]["face_name"] == "Me"
+        cmd = calls[-1]
+        assert cmd[0] == "mflux-generate-flux2" and cmd[cmd.index("--lora") + 1].endswith("lora.safetensors")
+        token = caption.removeprefix("a photo of ")
+        assert token in next(a for a in cmd if a.startswith("--prompt="))
+        # Faces do not work with FLUX 3.
+        assert client.post("/admin/api/try", headers=CHANGE,
+                           data={"preset": "face_portrait", "face": fid, "model": "flux3-image-klein"}).status_code == 400
+        # A result can be added to the photos for the next training.
+        r = client.post(f"/admin/api/faces/{fid}/photos/from-result", headers=CHANGE, data={"job_id": jobs[0]["id"]})
+        assert r.status_code == 200 and len(r.json()["photos"]) == 11
+        assert client.delete(f"/admin/api/faces/{fid}", headers=CHANGE).status_code == 204
+        assert not service.face_dir(fid).exists()
