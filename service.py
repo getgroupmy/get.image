@@ -25,6 +25,8 @@ PRESETS = {
 }
 STOP = threading.Event()
 KEYS = {}
+MAX_ACTIVE_JOBS = 10
+CURRENT = None  # the running model process, so shutdown can stop it
 
 @contextmanager
 def db():
@@ -49,7 +51,11 @@ def initialize():
     ROOT.chmod(0o700)
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL)")
+        interrupted = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='running'")]
         c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
+    # Jobs cut off by a crash or restart must not leave user uploads on disk.
+    for job_id in interrupted:
+        shutil.rmtree(path_for(job_id), ignore_errors=True)
 
 def owner(authorization: str = Header(default="")):
     token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
@@ -69,6 +75,24 @@ def claim():
             c.execute("UPDATE jobs SET status='running' WHERE id=?", (row["id"],))
         return row
 
+def run_model(cmd, cwd):
+    """Run the model CLI, stopping it if the service shuts down."""
+    global CURRENT
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    CURRENT = proc
+    try:
+        deadline = time.monotonic() + 900
+        while proc.poll() is None:
+            if STOP.is_set() or time.monotonic() > deadline:
+                proc.kill()
+                proc.wait()
+                raise RuntimeError("Model run interrupted")
+            STOP.wait(0.5)
+    finally:
+        CURRENT = None
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+
 def run_job(row):
     directory = path_for(row["id"])
     editing = row["preset"] != "generate"
@@ -79,8 +103,7 @@ def run_job(row):
            "--low-ram", "--no-exif", "--output", str(directory / "raw.png")]
     if editing:
         cmd.extend(["--image-paths", str(directory / "input.png")])
-    subprocess.run(cmd, cwd=directory, check=True, timeout=900,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run_model(cmd, directory)
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
         if row["preset"] == "professional_portrait":
@@ -113,7 +136,10 @@ async def lifespan(app):
     thread.start()
     yield
     STOP.set()
-    thread.join(timeout=2)
+    proc = CURRENT
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+    thread.join(timeout=10)
 
 app = FastAPI(title="GET.IMAGE", version="0.1.0", lifespan=lifespan)
 
@@ -134,6 +160,22 @@ def public_job(row):
             "ai_generated": True, "official_id_eligible": False,
             "result": f"/v1/jobs/{job_id}/image" if row["status"] == "succeeded" else None}
 
+def active_jobs(application, conn=None):
+    query = "SELECT COUNT(*) FROM jobs WHERE owner=? AND status IN ('queued','running')"
+    if conn is not None:
+        return conn.execute(query, (application,)).fetchone()[0]
+    with db() as c:
+        return c.execute(query, (application,)).fetchone()[0]
+
+def flatten(im):
+    """Convert to RGB, putting transparent areas on white rather than black."""
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        background = Image.new("RGB", rgba.size, "white")
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    return im.convert("RGB")
+
 @app.post("/v1/jobs", status_code=202)
 def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
            image: UploadFile | None = File(None), application: str = Depends(owner)):
@@ -147,6 +189,10 @@ def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
         raise HTTPException(400, "Prompt required")
     if (preset == "generate") != (image is None):
         raise HTTPException(400, "An input image is required only for editing")
+    # Cheap early check so a full queue does not cost decoding work; the
+    # authoritative check is repeated in the insert transaction below.
+    if active_jobs(application) >= MAX_ACTIVE_JOBS:
+        raise HTTPException(429, "Application queue full")
     job_id = uuid.uuid4().hex
     directory = path_for(job_id)
     directory.mkdir(mode=0o700)
@@ -161,15 +207,14 @@ def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
                         raise ValueError("Unsupported image")
                     if im.width * im.height > Image.MAX_IMAGE_PIXELS:
                         raise ValueError("Image too large")
-                    clean = ImageOps.exif_transpose(im).convert("RGB")
+                    clean = flatten(ImageOps.exif_transpose(im))
                     clean.thumbnail((1536, 1536))
                     clean.save(directory / "input.png", format="PNG")
             except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
                 raise HTTPException(400, "Invalid or unsupported image")
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
-            count = c.execute("SELECT COUNT(*) FROM jobs WHERE owner=? AND status IN ('queued','running')", (application,)).fetchone()[0]
-            if count >= 10:
+            if active_jobs(application, c) >= MAX_ACTIVE_JOBS:
                 raise HTTPException(429, "Application queue full")
             c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", (job_id, application, preset, prompt, "queued", time.time()))
     except Exception:
