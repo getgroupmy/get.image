@@ -212,3 +212,121 @@ def test_run_model_reports_failure(tmp_path):
     service.STOP.clear()
     with pytest.raises(Exception):
         service.run_model(["false"], tmp_path)
+
+
+# --- Console at /admin, behind Cloudflare Access ---
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+import jwt as pyjwt
+
+TEAM, AUD = "team.cloudflareaccess.com", "aud-tag-123"
+SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class FakeJwks:
+    def get_signing_key_from_jwt(self, token):
+        class K:
+            key = SIGNING_KEY.public_key()
+        return K()
+
+
+def access_token(email="owner@example.com", aud=AUD, iss=f"https://{TEAM}", exp=3600, key=SIGNING_KEY):
+    now = int(time.time())
+    return pyjwt.encode({"email": email, "aud": [aud], "iss": iss, "iat": now, "exp": now + exp}, key, algorithm="RS256")
+
+
+def signed_in(email="owner@example.com", changing=False):
+    h = {"Cf-Access-Jwt-Assertion": access_token(email)}
+    if changing:
+        h["X-Requested-With"] = "get-image"
+    return h
+
+
+@pytest.fixture
+def console(env, monkeypatch):
+    monkeypatch.setenv("GET_IMAGE_ACCESS_TEAM", TEAM)
+    monkeypatch.setenv("GET_IMAGE_ACCESS_AUD", AUD)
+    monkeypatch.setattr(service, "access_jwks", lambda team: FakeJwks())
+    return env
+
+
+def test_console_hidden_without_access_config(env):
+    with TestClient(service.app) as client:
+        assert client.get("/admin", headers=signed_in()).status_code == 404
+        assert client.get("/admin/api/overview", headers=signed_in()).status_code == 404
+
+
+def test_console_requires_valid_access_token(console):
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with TestClient(service.app) as client:
+        assert client.get("/admin").status_code == 403
+        for bad in (access_token(aud="other-app"), access_token(iss="https://evil.example"),
+                    access_token(exp=-60), access_token(key=other_key), "not-a-token"):
+            assert client.get("/admin", headers={"Cf-Access-Jwt-Assertion": bad}).status_code == 403
+        page = client.get("/admin", headers=signed_in())
+        assert page.status_code == 200
+        assert "GET IMAGE" in page.text
+        assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
+        assert client.get("/admin/api/overview", headers=signed_in()).json()["user"] == "owner@example.com"
+
+
+def test_console_clients_create_use_revoke(console):
+    with TestClient(service.app) as client:
+        # Changes need the console's own header, so other sites cannot make them.
+        assert client.post("/admin/api/clients", headers=signed_in(), data={"name": "get.apad"}).status_code == 403
+        assert client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "Bad Name!"}).status_code == 400
+        assert client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "get.ride"}).status_code == 400
+        made = client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "get.apad"})
+        assert made.status_code == 201
+        key, cid = made.json()["api_key"], made.json()["id"]
+        assert client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "get.apad"}).status_code == 409
+        auth = {"Authorization": "Bearer " + key}
+        job = client.post("/v1/jobs", headers=auth, data={"preset": "generate", "prompt": "secret prompt"})
+        assert job.status_code == 202
+        assert wait_done(client, "/v1/jobs/" + job.json()["id"], auth)["status"] == "succeeded"
+        overview = client.get("/admin/api/overview", headers=signed_in()).json()
+        apad = next(c for c in overview["clients"] if c["name"] == "get.apad")
+        assert apad["jobs"] == 1 and apad["key_prefix"] == key[:9]
+        assert "api_key" not in apad
+        assert any(c["name"] == "get.ride" and c["from_config"] for c in overview["clients"])
+        assert overview["stats"]["succeeded"] == 1
+        # Jobs list shows status, never the prompt.
+        jobs = client.get("/admin/api/jobs", headers=signed_in())
+        assert jobs.json()["jobs"][0]["client"] == "get.apad"
+        assert "secret prompt" not in jobs.text
+        assert client.delete("/admin/api/clients/" + cid, headers=signed_in(changing=True)).status_code == 204
+        assert client.get("/v1/jobs/" + job.json()["id"], headers=auth).status_code == 401
+        actions = [a["action"] for a in client.get("/admin/api/overview", headers=signed_in()).json()["audit"]]
+        assert actions == ["client.revoked", "client.created"]
+
+
+def test_console_try_it_is_private_per_person(console):
+    with TestClient(service.app) as client:
+        made = client.post("/admin/api/try", headers=signed_in(changing=True), data={"preset": "white_background"},
+                           files={"image": ("s.png", png(), "image/png")})
+        assert made.status_code == 202
+        job = made.json()["id"]
+        for _ in range(100):
+            mine = client.get("/admin/api/try", headers=signed_in()).json()["jobs"]
+            if mine[0]["status"] == "succeeded":
+                break
+            time.sleep(0.05)
+        assert mine[0]["result"] == f"/admin/api/try/{job}/image"
+        assert client.get(mine[0]["result"], headers=signed_in()).headers["content-type"] == "image/png"
+        # Another signed-in person and an app key cannot see it.
+        assert client.get("/admin/api/try", headers=signed_in("other@example.com")).json()["jobs"] == []
+        assert client.get(mine[0]["result"], headers=signed_in("other@example.com")).status_code == 404
+        assert client.get("/v1/jobs/" + job, headers=A).status_code == 404
+        # Console jobs are listed as "console" and kept out of the app totals.
+        assert client.get("/admin/api/jobs", headers=signed_in()).json()["jobs"][0]["client"] == "console"
+        assert client.get("/admin/api/overview", headers=signed_in()).json()["stats"]["jobs"] == 0
+        assert client.delete("/admin/api/try/" + job, headers=signed_in()).status_code == 403
+        assert client.delete("/admin/api/try/" + job, headers=signed_in(changing=True)).status_code == 204
+        assert client.get("/admin/api/try", headers=signed_in()).json()["jobs"] == []
+
+
+def test_deleting_queued_job_marks_usage_cancelled(console, no_worker):
+    with TestClient(service.app) as client:
+        job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).json()["id"]
+        assert client.delete("/v1/jobs/" + job, headers=A).status_code == 204
+        assert client.get("/admin/api/jobs", headers=signed_in()).json()["jobs"][0]["status"] == "cancelled"

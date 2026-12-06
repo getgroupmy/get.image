@@ -12,8 +12,12 @@ import uuid
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+import hashlib
+import re
+
+import jwt
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 ROOT = Path(os.environ.get("GET_IMAGE_DATA", str(Path.home() / ".get-image"))).expanduser().resolve()
@@ -27,6 +31,10 @@ STOP = threading.Event()
 KEYS = {}
 MAX_ACTIVE_JOBS = 10
 CURRENT = None  # the running model process, so shutdown can stop it
+ACCESS = {}  # Cloudflare Access team domain and audience tag for the web page
+CONSOLE_PREFIX = "console:"  # owner prefix for jobs started from the console's Try it tab
+CONSOLE_HTML = Path(__file__).with_name("admin.html")
+CLIENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{1,59}")
 
 @contextmanager
 def db():
@@ -46,23 +54,78 @@ def initialize():
         or v.startswith("REPLACE_") for k, v in config.items()
     ) or len(set(config.values())) != len(config):
         raise RuntimeError("Configure distinct random app keys (32+ characters).")
+    if any(name.startswith(CONSOLE_PREFIX) for name in config):
+        raise RuntimeError(f"App names must not start with {CONSOLE_PREFIX!r}.")
     KEYS = config
+    team = os.environ.get("GET_IMAGE_ACCESS_TEAM", "").strip().removeprefix("https://").rstrip("/")
+    aud = os.environ.get("GET_IMAGE_ACCESS_AUD", "").strip()
+    if bool(team) != bool(aud):
+        raise RuntimeError("Set both GET_IMAGE_ACCESS_TEAM and GET_IMAGE_ACCESS_AUD, or neither.")
+    ACCESS.clear()
+    if team:
+        ACCESS.update(team=team, aud=aud)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     ROOT.chmod(0o700)
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL)")
+        # API clients made in the console; only a hash of each key is kept.
+        c.execute("CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL)")
+        # One line per job, kept after the job and its image are deleted. No prompt or image.
+        c.execute("CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, finished REAL)")
+        c.execute("CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, action TEXT NOT NULL, target TEXT, by TEXT, origin TEXT)")
         interrupted = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='running'")]
         c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
+        c.execute("UPDATE usage SET status='failed', finished=? WHERE status='running'", (time.time(),))
     # Jobs cut off by a crash or restart must not leave user uploads on disk.
     for job_id in interrupted:
         shutil.rmtree(path_for(job_id), ignore_errors=True)
+
+def key_hash(key):
+    return hashlib.sha256(key.encode()).hexdigest()
 
 def owner(authorization: str = Header(default="")):
     token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
     for name, key in KEYS.items():
         if secrets.compare_digest(token.encode(), key.encode()):
             return name
+    if token:
+        with db() as c:
+            row = c.execute("SELECT name FROM clients WHERE key_hash=? AND active=1", (key_hash(token),)).fetchone()
+        if row:
+            return row["name"]
     raise HTTPException(401, "Invalid application credentials")
+
+_JWKS = {}
+
+def access_jwks(team):
+    """Signing keys Cloudflare Access uses for this team, cached and refreshed hourly."""
+    if team not in _JWKS:
+        _JWKS[team] = jwt.PyJWKClient(f"https://{team}/cdn-cgi/access/certs", lifespan=3600)
+    return _JWKS[team]
+
+def console_user(cf_access_jwt_assertion: str = Header(default="")):
+    """The signed-in person's email, from the login token Cloudflare Access adds.
+
+    The token is verified here as well as at Cloudflare, so the console stays
+    closed even if a request reaches the service without passing Access.
+    """
+    if not ACCESS:
+        raise HTTPException(404, "Not Found")
+    try:
+        key = access_jwks(ACCESS["team"]).get_signing_key_from_jwt(cf_access_jwt_assertion).key
+        claims = jwt.decode(cf_access_jwt_assertion, key, algorithms=["RS256"], audience=ACCESS["aud"],
+                            issuer=f"https://{ACCESS['team']}", options={"require": ["exp", "aud", "iss"]})
+    except jwt.PyJWTError:
+        raise HTTPException(403, "Sign in through Cloudflare Access")
+    email = claims.get("email")
+    if not isinstance(email, str) or "@" not in email:
+        raise HTTPException(403, "Sign in through Cloudflare Access")
+    return email.lower()
+
+def same_origin(x_requested_with: str = Header(default="")):
+    """Changes from the console must carry a header other sites cannot send without CORS."""
+    if x_requested_with != "get-image":
+        raise HTTPException(403, "Missing request header")
 
 def path_for(job_id):
     return ROOT / job_id
@@ -73,6 +136,7 @@ def claim():
         row = c.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
         if row:
             c.execute("UPDATE jobs SET status='running' WHERE id=?", (row["id"],))
+            c.execute("UPDATE usage SET status='running' WHERE job_id=?", (row["id"],))
         return row
 
 def run_model(cmd, cwd):
@@ -127,6 +191,7 @@ def worker():
             shutil.rmtree(path_for(row["id"]), ignore_errors=True)
         with db() as c:
             c.execute("UPDATE jobs SET status=?, prompt='' WHERE id=?", (status, row["id"]))
+            c.execute("UPDATE usage SET status=?, finished=? WHERE job_id=?", (status, time.time(), row["id"]))
 
 @asynccontextmanager
 async def lifespan(app):
@@ -176,9 +241,7 @@ def flatten(im):
         return background
     return im.convert("RGB")
 
-@app.post("/v1/jobs", status_code=202)
-def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
-           image: UploadFile | None = File(None), application: str = Depends(owner)):
+def create_job(application, preset, prompt, image):
     if preset not in (*PRESETS, "custom_edit", "generate"):
         raise HTTPException(400, "Unknown preset")
     if len(prompt) > 1500:
@@ -216,7 +279,10 @@ def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
             c.execute("BEGIN IMMEDIATE")
             if active_jobs(application, c) >= MAX_ACTIVE_JOBS:
                 raise HTTPException(429, "Application queue full")
-            c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", (job_id, application, preset, prompt, "queued", time.time()))
+            now = time.time()
+            c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?)", (job_id, application, preset, prompt, "queued", now))
+            c.execute("INSERT INTO usage (job_id, owner, preset, status, created) VALUES (?,?,?,?,?)",
+                      (job_id, application, preset, "queued", now))
     except Exception:
         shutil.rmtree(directory, ignore_errors=True)
         raise
@@ -225,20 +291,14 @@ def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
             image.file.close()
     return {"id": job_id, "status": "queued", "ai_generated": True, "official_id_eligible": False}
 
-@app.get("/v1/jobs/{job_id}")
-def status(job_id: str, application: str = Depends(owner)):
-    return public_job(get_owned(job_id, application))
-
-@app.get("/v1/jobs/{job_id}/image")
-def result(job_id: str, application: str = Depends(owner)):
+def result_file(job_id, application):
     row = get_owned(job_id, application)
     if row["status"] != "succeeded":
         raise HTTPException(409, "Result not available")
     return FileResponse(path_for(row["id"]) / "output.png", media_type="image/png",
                         headers={"Cache-Control": "private, no-store", "X-AI-Generated": "true"})
 
-@app.delete("/v1/jobs/{job_id}", status_code=204)
-def delete(job_id: str, application: str = Depends(owner)):
+def delete_job(job_id, application):
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT * FROM jobs WHERE id=? AND owner=?", (job_id, application)).fetchone()
@@ -247,4 +307,136 @@ def delete(job_id: str, application: str = Depends(owner)):
         if row["status"] == "running":
             raise HTTPException(409, "Job is running")
         c.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+        c.execute("UPDATE usage SET status='cancelled', finished=? WHERE job_id=? AND status='queued'",
+                  (time.time(), job_id))
     shutil.rmtree(path_for(job_id), ignore_errors=True)
+
+# Backend API: trusted application servers holding an app key.
+
+@app.post("/v1/jobs", status_code=202)
+def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
+           image: UploadFile | None = File(None), application: str = Depends(owner)):
+    return create_job(application, preset, prompt, image)
+
+@app.get("/v1/jobs/{job_id}")
+def status(job_id: str, application: str = Depends(owner)):
+    return public_job(get_owned(job_id, application))
+
+@app.get("/v1/jobs/{job_id}/image")
+def result(job_id: str, application: str = Depends(owner)):
+    return result_file(job_id, application)
+
+@app.delete("/v1/jobs/{job_id}", status_code=204)
+def delete(job_id: str, application: str = Depends(owner)):
+    delete_job(job_id, application)
+
+
+# Console at /admin: people signed in through Cloudflare Access (protected path image.getcdn.link/admin).
+
+CONSOLE_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                               "img-src 'self' blob:; connect-src 'self'; form-action 'none'; "
+                               "frame-ancestors 'none'; base-uri 'none'",
+    "X-Frame-Options": "DENY",
+    "Cache-Control": "private, no-store",
+    "Referrer-Policy": "no-referrer",
+}
+
+def audit(action, target, who, request):
+    origin = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "")
+    with db() as c:
+        c.execute("INSERT INTO audit VALUES (?,?,?,?,?)", (time.time(), action, target[:160], who, origin[:60]))
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else None
+
+@app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
+def console_page(user: str = Depends(console_user)):
+    return HTMLResponse(CONSOLE_HTML.read_text(), headers=CONSOLE_HEADERS)
+
+@app.get("/admin/api/overview", include_in_schema=False)
+def console_overview(user: str = Depends(console_user)):
+    day_ago = time.time() - 86400
+    with db() as c:
+        totals = c.execute("""SELECT COUNT(*) total, SUM(created>=?) today, SUM(status='succeeded') ok,
+                              SUM(status='failed') failed, SUM(status IN ('queued','running')) active,
+                              AVG(CASE WHEN status='succeeded' THEN finished-created END) avg_s
+                              FROM usage WHERE owner NOT LIKE 'console:%'""", (day_ago,)).fetchone()
+        per = {r["owner"]: r for r in c.execute(
+            "SELECT owner, COUNT(*) n, SUM(status='failed') failed, MAX(created) last FROM usage GROUP BY owner")}
+        rows = c.execute("SELECT * FROM clients ORDER BY created DESC").fetchall()
+        log = c.execute("SELECT * FROM audit ORDER BY at DESC LIMIT 30").fetchall()
+
+    def usage_of(name):
+        u = per.get(name)
+        return {"jobs": u["n"] if u else 0, "failed": (u["failed"] or 0) if u else 0, "last_used_at": iso(u["last"]) if u else None}
+
+    clients = [{"id": None, "name": n, "key_prefix": None, "active": True, "created_at": None, "from_config": True,
+                **usage_of(n)} for n in KEYS]
+    clients += [{"id": r["id"], "name": r["name"], "key_prefix": r["key_prefix"], "active": bool(r["active"]),
+                 "created_at": iso(r["created"]), "from_config": False, **usage_of(r["name"])} for r in rows]
+    return {"user": user, "model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")),
+            "stats": {"jobs": totals["total"], "today": totals["today"] or 0, "succeeded": totals["ok"] or 0,
+                      "failed": totals["failed"] or 0, "active": totals["active"] or 0,
+                      "avg_seconds": round(totals["avg_s"]) if totals["avg_s"] else None},
+            "clients": clients,
+            "audit": [{"at": iso(r["at"]), "action": r["action"], "target": r["target"], "by": r["by"],
+                       "origin": r["origin"]} for r in log]}
+
+@app.post("/admin/api/clients", status_code=201, include_in_schema=False, dependencies=[Depends(same_origin)])
+def console_create_client(request: Request, name: str = Form(...), user: str = Depends(console_user)):
+    name = name.strip().lower()
+    if not CLIENT_NAME.fullmatch(name) or name.startswith(CONSOLE_PREFIX) or name in KEYS:
+        raise HTTPException(400, "Use 2-60 lowercase letters, digits, dots, dashes or underscores, not already in use")
+    key = "gi_" + secrets.token_urlsafe(32)
+    cid = "cli_" + secrets.token_hex(6)
+    try:
+        with db() as c:
+            c.execute("INSERT INTO clients VALUES (?,?,?,?,1,?)", (cid, name, key_hash(key), key[:9], time.time()))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "A client with that name already exists")
+    audit("client.created", f"{cid} {name}", user, request)
+    # The key is shown this once; only its hash is kept.
+    return {"id": cid, "name": name, "api_key": key}
+
+@app.delete("/admin/api/clients/{cid}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
+def console_revoke_client(cid: str, request: Request, user: str = Depends(console_user)):
+    with db() as c:
+        row = c.execute("SELECT name FROM clients WHERE id=? AND active=1", (cid,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Client not found")
+        c.execute("UPDATE clients SET active=0 WHERE id=?", (cid,))
+    audit("client.revoked", f"{cid} {row['name']}", user, request)
+
+@app.get("/admin/api/jobs", include_in_schema=False)
+def console_jobs(user: str = Depends(console_user)):
+    """Status only. Prompts and images stay readable only with the client's key."""
+    with db() as c:
+        rows = c.execute("SELECT * FROM usage ORDER BY created DESC LIMIT 100").fetchall()
+    return {"jobs": [{"id": r["job_id"], "client": "console" if r["owner"].startswith(CONSOLE_PREFIX) else r["owner"],
+                      "preset": r["preset"], "status": r["status"], "created_at": iso(r["created"]),
+                      "seconds": round(r["finished"] - r["created"]) if r["finished"] else None} for r in rows]}
+
+def try_owner(user):
+    return CONSOLE_PREFIX + user
+
+@app.get("/admin/api/try", include_in_schema=False)
+def console_try_list(user: str = Depends(console_user)):
+    with db() as c:
+        rows = c.execute("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 30", (try_owner(user),)).fetchall()
+    return {"jobs": [{**public_job(r), "created_at": iso(r["created"]),
+                      "result": f"/admin/api/try/{r['id']}/image" if r["status"] == "succeeded" else None}
+                     for r in rows]}
+
+@app.post("/admin/api/try", status_code=202, include_in_schema=False, dependencies=[Depends(same_origin)])
+def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""),
+                image: UploadFile | None = File(None), user: str = Depends(console_user)):
+    return create_job(try_owner(user), preset, prompt, image)
+
+@app.get("/admin/api/try/{job_id}/image", include_in_schema=False)
+def console_try_image(job_id: str, user: str = Depends(console_user)):
+    return result_file(job_id, try_owner(user))
+
+@app.delete("/admin/api/try/{job_id}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
+def console_try_delete(job_id: str, user: str = Depends(console_user)):
+    delete_job(job_id, try_owner(user))

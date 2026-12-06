@@ -43,6 +43,19 @@ This installs dependencies and MFLUX, writes a new `get.ride` app key to `~/.con
 
 Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloudflare Tunnel on Mac-Mini-7, which forwards to `http://localhost:8700`. No port is opened on the Mac. The API stays bound to localhost; only callers holding an app key can use the job endpoints.
 
+## Console
+
+`https://image.getcdn.link/admin` is the admin console, laid out like the get.ocr, get.ekyc and get.sms consoles: API clients (create and revoke app keys, usage per client, activity log), Try it (make an image from the browser), Jobs (status of recent jobs, never prompts or images) and Integrate (example calls).
+
+Sign-in is Cloudflare Access (application "get.image console", policy "GET.route admins"). The service also verifies the Access login token itself, so the console stays closed even if a request reaches the Mac without passing Access. Turn it on by adding these two lines to `~/.config/get-image/env` and re-running `./deploy/setup-mac.sh`:
+
+```sh
+GET_IMAGE_ACCESS_TEAM=noisy-union-cf27.cloudflareaccess.com
+GET_IMAGE_ACCESS_AUD=<the application's AUD tag from Zero Trust, Access, Applications>
+```
+
+Without them `/admin` answers 404. Keys made in the console are stored only as SHA-256 hashes and work alongside the keys in `GET_IMAGE_APP_KEYS`. Images made in Try it belong to the signed-in person and are not visible to apps or other people.
+
 ## API
 
 All job endpoints require `Authorization: Bearer <app-key>`. Only trusted application backends hold app keys; never embed them in Flutter/mobile clients. Each job is private to its owning app.
