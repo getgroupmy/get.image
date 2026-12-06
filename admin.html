@@ -3,368 +3,499 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GET IMAGE console</title>
+<title>get.image console</title>
 <style>
-  :root { --bg:#f6f7f9; --card:#fff; --ink:#16202c; --muted:#5b6777; --line:#dfe3e9; --accent:#6d3fd1; --accent-ink:#fff;
-          --ok:#12734a; --bad:#b3261e; --warn:#8a5a00; --code:#eef1f5; }
+  :root { --bg:#f5f6f8; --card:#fff; --ink:#16202c; --mute:#667085; --line:#e3e6eb; --brand:#6d3fd1;
+          --ok:#12805c; --bad:#c0362c; --warn:#b26a00; --info:#3b5bdb; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg:#12161c; --card:#1a2029; --ink:#e8ecf1; --muted:#9aa6b5; --line:#2c3541; --accent:#b19cf7; --accent-ink:#160b2e;
-            --ok:#5fd0a0; --bad:#ff8a80; --warn:#f0c060; --code:#232b36; }
+    :root { --bg:#10151b; --card:#19212b; --ink:#e8edf3; --mute:#93a0b1; --line:#2a3542; --brand:#b19cf7;
+            --ok:#3ecf9a; --bad:#ff7b72; --warn:#f0b34a; --info:#8da2ff; }
   }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
-  header { display:flex; align-items:center; gap:12px; padding:14px 16px; border-bottom:1px solid var(--line); background:var(--card); flex-wrap:wrap; }
-  header h1 { font-size:17px; margin:0; flex:1; }
-  header a { color:var(--muted); font-size:13px; }
-  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); display:inline-block; margin-right:6px; }
-  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); }
-  main { max-width:980px; margin:0 auto; padding:16px; }
-  nav { display:flex; gap:4px; flex-wrap:wrap; margin-bottom:16px; }
-  nav button { background:none; border:1px solid transparent; color:var(--muted); padding:8px 12px; border-radius:8px; font:inherit; cursor:pointer; }
-  nav button[aria-selected=true] { background:var(--card); border-color:var(--line); color:var(--ink); font-weight:600; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
-  h2 { font-size:16px; margin:0 0 10px; }
-  p { margin:0 0 10px; } .muted { color:var(--muted); } .small { font-size:13px; }
-  a { color:var(--accent); }
-  label { display:block; font-weight:600; font-size:13px; margin:10px 0 4px; }
-  input[type=text], input[type=email], input[type=file], select, textarea { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); font:inherit; }
-  textarea { min-height:80px; resize:vertical; }
-  button.primary, button.plain, button.danger { padding:9px 14px; border-radius:8px; font:inherit; cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--ink); }
-  button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); font-weight:600; }
-  button.danger { color:var(--bad); }
-  button:disabled { opacity:.55; cursor:default; }
-  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; } .row > div { flex:1; min-width:200px; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 16px; background:var(--card); border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0 8px 0 0; }
+  header h1 span { color:var(--brand); }
+  nav { display:flex; gap:2px; flex-wrap:wrap; }
+  nav button { background:none; border:0; color:var(--mute); padding:8px 11px; border-radius:8px; font:inherit; cursor:pointer; }
+  nav button.on { background:var(--bg); color:var(--ink); font-weight:600; }
+  #whoami { margin-left:auto; color:var(--mute); font-size:13px; }
+  main { max-width:1180px; margin:0 auto; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  h2 { font-size:15px; margin:0 0 12px; }
   .scroll { overflow-x:auto; }
-  table { width:100%; border-collapse:collapse; font-size:14px; }
-  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
-  th { color:var(--muted); font-weight:600; font-size:12px; text-transform:uppercase; letter-spacing:.03em; }
-  code, pre { font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--code); border-radius:6px; }
-  code { padding:1px 5px; } pre { padding:12px; overflow-x:auto; margin:0 0 10px; white-space:pre-wrap; word-break:break-word; }
-  .notice { border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:8px; padding:12px; margin-bottom:12px; }
-  .notice code { word-break:break-all; white-space:normal; }
-  .notice.bad { border-left-color:var(--bad); } .notice.ok { border-left-color:var(--ok); } .notice.warn { border-left-color:var(--warn); }
-  .tag { font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); }
-  .tag.ok { color:var(--ok); } .tag.bad { color:var(--bad); } .tag.warn { color:var(--warn); }
-  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin-bottom:16px; }
-  .stat { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
-  .stat b { display:block; font-size:22px; } .stat span { color:var(--muted); font-size:13px; }
-  .preview { max-width:220px; max-height:220px; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:var(--mute); font-weight:600; white-space:nowrap; }
+  .pill { display:inline-block; padding:1px 9px; border-radius:99px; font-size:12px; font-weight:600; border:1px solid currentColor; white-space:nowrap; }
+  .succeeded,.sent,.on,.active,.updated { color:var(--ok); } .failed,.revoked { color:var(--bad); } .running,.queued { color:var(--info); }
+  .cancelled,.config { color:var(--mute); }
+  input, select, textarea { font:inherit; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); width:100%; }
+  textarea { min-height:90px; }
+  label { display:block; font-size:12px; color:var(--mute); margin:10px 0 4px; }
+  label.check { display:flex; gap:8px; align-items:center; font-size:14px; color:var(--ink); }
+  label.check input { width:auto; }
+  button.btn, a.btn { display:inline-block; font:inherit; font-weight:600; padding:7px 13px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; text-decoration:none; }
+  button.btn:disabled { opacity:.5; cursor:default; }
+  .btn.primary { background:var(--brand); border-color:var(--brand); color:#fff; }
+  @media (prefers-color-scheme: dark) { .btn.primary { color:#160b2e; } }
+  button.danger { color:var(--bad); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .stats { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 16px; min-width:120px; }
+  .stat b { display:block; font-size:22px; }
+  .mute { color:var(--mute); font-size:13px; }
+  .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .mono { font-family:ui-monospace,monospace; word-break:break-all; }
+  pre.code { font:13px/1.5 ui-monospace,monospace; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px 12px; white-space:pre-wrap; word-break:break-word; margin:0 0 8px; }
+  .nowrap { white-space:nowrap; }
+  .acts { white-space:nowrap; } .acts .btn + .btn { margin-left:6px; }
+  .hide { display:none !important; }
+  .secret { background:var(--bg); border:1px dashed var(--warn); border-radius:8px; padding:12px; margin:12px 0; }
+  .warnbox { border:1px solid var(--line); border-left:4px solid var(--warn); border-radius:8px; padding:10px 12px; margin-bottom:16px; background:var(--card); font-size:14px; }
+  .body { max-width:520px; white-space:pre-wrap; word-break:break-word; font-size:13px; }
+  .err { color:var(--bad); margin-top:8px; min-height:1em; }
+  dialog { border:1px solid var(--line); border-radius:12px; background:var(--card); color:var(--ink); max-width:560px; width:calc(100% - 32px); }
+  dialog::backdrop { background:rgba(0,0,0,.4); }
+  #login { max-width:380px; margin:8vh auto; }
   .results { display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:12px; }
-  .result { border:1px solid var(--line); border-radius:10px; padding:10px; background:var(--bg); }
-  .result img { width:100%; border-radius:6px; display:block; margin-bottom:8px; background:var(--code); }
-  .result .ph { aspect-ratio:7/9; border-radius:6px; background:var(--code); display:flex; align-items:center; justify-content:center; margin-bottom:8px; color:var(--muted); font-size:13px; text-align:center; padding:8px; }
+  .result { border:1px solid var(--line); border-radius:12px; padding:10px; background:var(--bg); }
+  .result img { width:100%; border-radius:8px; display:block; margin-bottom:8px; }
+  .result .ph { aspect-ratio:7/9; border-radius:8px; background:var(--card); border:1px dashed var(--line); display:flex; align-items:center; justify-content:center; margin-bottom:8px; color:var(--mute); font-size:13px; text-align:center; padding:8px; }
   .result p { margin:0 0 6px; }
-  [hidden] { display:none !important; }
+  .preview { max-width:200px; max-height:200px; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>GET IMAGE</h1>
-  <span class="small muted" id="health"><span class="dot"></span>checking…</span>
-  <span class="small muted" id="who"></span>
-  <a href="/cdn-cgi/access/logout">Sign out</a>
-</header>
-<main>
-  <nav role="tablist">
-    <button role="tab" data-tab="clients" aria-selected="true">API clients</button>
-    <button role="tab" data-tab="try" aria-selected="false">Try it</button>
-    <button role="tab" data-tab="jobs" aria-selected="false">Jobs</button>
-    <button role="tab" data-tab="people" aria-selected="false" hidden id="people-tab">People</button>
-    <button role="tab" data-tab="integrate" aria-selected="false">Integrate</button>
+  <h1>get<span>.image</span></h1>
+  <nav id="nav" class="hide">
+    <button data-tab="overview" class="on">Overview</button>
+    <button data-tab="apps">Apps</button>
+    <button data-tab="try">Try it</button>
+    <button data-tab="jobs">Jobs</button>
+    <button data-tab="users">Users</button>
+    <button data-tab="audit">Audit</button>
+    <button data-tab="changes">Changelog</button>
+    <button data-tab="account">Account</button>
   </nav>
-  <p id="error" class="notice bad" hidden></p>
+  <span id="whoami"></span>
+  <button class="btn hide" id="signOutTop">Sign out</button>
+</header>
 
-  <section data-panel="clients">
+<main>
+  <section id="login" class="card hide">
+    <h2>Sign in</h2>
+    <form id="loginForm">
+      <label for="lu">Username</label><input id="lu" autocomplete="username" required>
+      <label for="lp">Password</label><input id="lp" type="password" autocomplete="current-password" required>
+      <label class="check"><input id="lr" type="checkbox"> Keep me signed in for 30 days</label>
+      <div class="bar" style="margin-top:12px"><button class="btn primary">Sign in</button></div>
+    </form>
+    <details style="margin-top:16px">
+      <summary class="mute">First time, or forgot your password?</summary>
+      <p class="mute">On the Mac mini, in the get.image folder, run <span class="mono">./deploy/add-console-user.sh kabeer</span>. It creates the user as an owner, or sets a new password if it exists.</p>
+    </details>
+    <div id="loginErr" class="err"></div>
+  </section>
+
+  <section id="tab-overview" class="tab hide">
     <div class="stats" id="stats"></div>
-    <div id="new-key" class="notice ok" hidden></div>
-    <div class="card" id="client-new">
-      <h2>New API client</h2>
-      <p class="muted small">One client per app that will call this service. The key is shown once.</p>
-      <form id="client-form" class="row">
-        <div><label for="c-name">App name</label><input type="text" id="c-name" maxlength="60" placeholder="get.ride" required pattern="[a-z0-9][a-z0-9._\-]{1,59}"></div>
-        <button class="primary" type="submit">Create</button>
-      </form>
-    </div>
-    <div class="card">
-      <h2>Clients</h2>
-      <div class="scroll"><table>
-        <thead><tr><th>Name</th><th>Key</th><th>Jobs</th><th>Failed</th><th>Last used</th><th></th></tr></thead>
-        <tbody id="clients"></tbody>
-      </table></div>
-      <p id="clients-empty" class="muted" hidden>No clients yet. Create one above to get an API key.</p>
-      <p class="muted small" style="margin-top:10px">Clients marked <span class="tag">server config</span> come from <code>GET_IMAGE_APP_KEYS</code> in <code>~/.config/get-image/env</code> on the Mac mini and are changed there.</p>
-      <details style="margin-top:14px"><summary class="muted small">Activity in this console</summary>
-        <div class="scroll"><table><thead><tr><th>When</th><th>What</th><th>Client</th><th>By</th><th>From</th></tr></thead><tbody id="audit"></tbody></table></div>
-      </details>
-    </div>
+    <div class="card"><h2>Model</h2><div id="ovModel" class="mute"></div></div>
+    <div class="card"><h2>Apps</h2><div class="scroll"><table id="ovApps"></table></div></div>
   </section>
 
-  <section data-panel="try" hidden>
-    <div class="notice warn small">Every result is made by an AI model and is marked as AI-generated. Do not use it for a passport, an ID card or identity checks: those need an unaltered photo.</div>
-    <div class="card">
-      <h2>Make an image</h2>
-      <p class="muted small">Runs on this Mac mini. Your upload is deleted once the image is made; the result stays until you delete it here.</p>
-      <form id="try-form">
-        <div class="row">
-          <div><label for="t-preset">What to do</label><select id="t-preset">
-            <option value="professional_portrait">Professional profile portrait</option>
-            <option value="white_background">White background</option>
-            <option value="custom_edit">Edit a photo with my own instructions</option>
-            <option value="generate">Make a new image from a description</option>
-          </select></div>
-        </div>
-        <div id="t-file-box">
-          <label for="t-file">Photo (JPEG, PNG or WEBP, up to 10 MB)</label>
-          <input type="file" id="t-file" accept="image/jpeg,image/png,image/webp">
-          <img id="t-preview" class="preview" alt="Selected photo" hidden>
-        </div>
-        <div id="t-prompt-box" hidden>
-          <label for="t-prompt" id="t-prompt-label">Instructions</label>
-          <textarea id="t-prompt" maxlength="1500"></textarea>
-        </div>
-        <p style="margin-top:12px"><button class="primary" type="submit" id="t-go">Start</button></p>
-      </form>
+  <section id="tab-apps" class="tab hide">
+    <div class="card hide" id="appNew">
+      <h2>Link a new app</h2>
+      <p class="mute" style="margin-top:0">One app per backend that will call get.image. The key is shown once; store it in that app's server secrets, never inside a mobile or web app.</p>
+      <div class="grid"><div><label for="aName">App name</label><input id="aName" maxlength="60" placeholder="get.apad"></div></div>
+      <div class="bar" style="margin-top:12px"><button class="btn primary" id="aGo">Create app</button></div>
+      <div id="aKey"></div>
+      <div id="aErr" class="err"></div>
     </div>
-    <div class="card">
-      <h2>Your results</h2>
-      <div class="results" id="results"></div>
-      <p id="results-empty" class="muted" hidden>Nothing yet. Results you make here appear in this list.</p>
-    </div>
-  </section>
-
-  <section data-panel="jobs" hidden>
-    <div class="card">
-      <h2>Recent jobs</h2>
-      <p class="muted small">Status only. Prompts and images are readable only with the client's API key.</p>
-      <div class="scroll"><table>
-        <thead><tr><th>Job</th><th>Client</th><th>What</th><th>Status</th><th>Took</th><th>Created</th></tr></thead>
-        <tbody id="jobs"></tbody>
-      </table></div>
-      <p id="jobs-empty" class="muted" hidden>No jobs yet. Jobs appear when an app calls <code>POST /v1/jobs</code>.</p>
-    </div>
-  </section>
-
-  <section data-panel="people" hidden>
-    <div class="card">
-      <h2>Who can sign in</h2>
-      <p class="muted small">People open <code id="console-url">/admin</code>, enter their email and type the one-time code Cloudflare sends them. Only emails on this list get into the console; anyone else sees a "No access" page. Changes take effect on their next click.</p>
-      <p class="muted small"><b>Viewer</b>: sees the console and can make images in Try it. <b>Admin</b>: can also create and revoke API clients. <b>Owner</b>: can also manage this list. Owners are set in <code>GET_IMAGE_CONSOLE_OWNERS</code> on the Mac mini.</p>
-      <form id="person-form" class="row">
-        <div><label for="p-email">Email</label><input type="email" id="p-email" maxlength="254" required autocomplete="off" placeholder="name@example.com"></div>
-        <div style="max-width:180px"><label for="p-role">Role</label><select id="p-role"><option value="viewer">Viewer</option><option value="admin">Admin</option></select></div>
-        <button class="primary" type="submit">Add</button>
-      </form>
-    </div>
-    <div class="card">
-      <h2>People</h2>
-      <div class="scroll"><table>
-        <thead><tr><th>Email</th><th>Role</th><th>Last sign-in</th><th>Added</th><th></th></tr></thead>
-        <tbody id="people"></tbody>
-      </table></div>
-    </div>
-  </section>
-
-  <section data-panel="integrate" hidden>
+    <div class="card"><h2>Apps</h2><div class="scroll"><table id="apps"></table></div>
+      <p class="mute">Apps marked <span class="pill config">server config</span> come from <span class="mono">GET_IMAGE_APP_KEYS</span> in <span class="mono">~/.config/get-image/env</span> on the Mac mini and are changed there.</p></div>
     <div class="card">
       <h2>Calling the API</h2>
-      <p>Call it from your backend with the client's key in <code>Authorization: Bearer</code>. Do not ship the key inside a mobile or web app.</p>
+      <p class="mute" style="margin-top:0">From the app's backend, with its key in <span class="mono">Authorization: Bearer</span>. Photos up to 10 MB (JPEG, PNG or WEBP); up to 10 jobs per app waiting or running. Every result is marked <span class="mono">ai_generated: true</span> and <span class="mono">official_id_eligible: false</span>.</p>
       <label>Professional portrait from a photo</label>
-      <pre data-snippet>curl -s -X POST {BASE}/v1/jobs -H "Authorization: Bearer $KEY" -F preset=professional_portrait -F image=@photo.jpg</pre>
+      <pre class="code" data-snippet>curl -s -X POST {BASE}/v1/jobs -H "Authorization: Bearer $KEY" -F preset=professional_portrait -F image=@photo.jpg</pre>
       <label>Edit a photo with your own instructions</label>
-      <pre data-snippet>curl -s -X POST {BASE}/v1/jobs -H "Authorization: Bearer $KEY" -F preset=custom_edit -F prompt="Make the background light grey" -F image=@photo.jpg</pre>
+      <pre class="code" data-snippet>curl -s -X POST {BASE}/v1/jobs -H "Authorization: Bearer $KEY" -F preset=custom_edit -F prompt="Make the background light grey" -F image=@photo.jpg</pre>
       <label>A new image from a description</label>
-      <pre data-snippet>curl -s -X POST {BASE}/v1/jobs -H "Authorization: Bearer $KEY" -F preset=generate -F prompt="A red bicycle against a white wall"</pre>
-      <label>Check a job, then fetch the image once it has succeeded</label>
-      <pre data-snippet>curl -s {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
-      <pre data-snippet>curl -s {BASE}/v1/jobs/$JOB_ID/image -H "Authorization: Bearer $KEY" -o result.png</pre>
-      <label>Delete a job and its image</label>
-      <pre data-snippet>curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
-      <p class="muted small">Photos up to 10 MB (JPEG, PNG or WEBP). Up to 10 jobs per client waiting or running at once. Results stay until deleted. Every job is marked <code>ai_generated: true</code> and <code>official_id_eligible: false</code>.</p>
+      <pre class="code" data-snippet>curl -s -X POST {BASE}/v1/jobs -H "Authorization: Bearer $KEY" -F preset=generate -F prompt="A red bicycle against a white wall"</pre>
+      <label>Check a job, fetch the image once it has succeeded, then delete it</label>
+      <pre class="code" data-snippet>curl -s {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"
+curl -s {BASE}/v1/jobs/$JOB_ID/image -H "Authorization: Bearer $KEY" -o result.png
+curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
+    </div>
+  </section>
+
+  <section id="tab-try" class="tab hide">
+    <div class="warnbox">Every result is made by an AI model and is marked as AI-generated. Do not use it for a passport, an ID card or identity checks: those need an unaltered photo.</div>
+    <div class="card">
+      <h2>Make an image</h2>
+      <p class="mute" style="margin-top:0">Runs on this Mac mini. Your upload is deleted once the image is made; the result stays until you delete it. Only you see your results.</p>
+      <div class="grid">
+        <div><label for="tPreset">What to do</label><select id="tPreset">
+          <option value="professional_portrait">Professional profile portrait</option>
+          <option value="white_background">White background</option>
+          <option value="custom_edit">Edit a photo with my own instructions</option>
+          <option value="generate">Make a new image from a description</option>
+        </select></div>
+        <div id="tFileBox"><label for="tFile">Photo (JPEG, PNG or WEBP, up to 10 MB)</label><input id="tFile" type="file" accept="image/jpeg,image/png,image/webp"></div>
+      </div>
+      <img id="tPreview" class="preview hide" alt="Selected photo">
+      <div id="tPromptBox" class="hide"><label for="tPrompt" id="tPromptLabel">What to change</label><textarea id="tPrompt" maxlength="1500"></textarea></div>
+      <div class="bar" style="margin-top:12px"><button class="btn primary" id="tGo">Start</button></div>
+      <div id="tErr" class="err"></div>
+    </div>
+    <div class="card"><h2>Your results</h2><div class="results" id="results"></div><p id="resultsEmpty" class="mute hide">Nothing yet. Images you make here appear in this list.</p></div>
+  </section>
+
+  <section id="tab-jobs" class="tab hide">
+    <div class="card"><h2>Jobs</h2><p class="mute" style="margin-top:0">Status only. Prompts and images are readable only with the app's key.</p><div class="scroll"><table id="jobs"></table></div></div>
+  </section>
+
+  <section id="tab-users" class="tab hide">
+    <div class="card">
+      <h2>New console user</h2>
+      <div class="grid">
+        <div><label for="uName">Username</label><input id="uName" maxlength="60" autocomplete="off"></div>
+        <div><label for="uPass">Password (10+ characters)</label><input id="uPass" type="password" autocomplete="new-password"></div>
+        <div><label for="uRole">Role</label><select id="uRole"></select></div>
+      </div>
+      <div class="bar" style="margin-top:12px"><button class="btn primary" id="uGo">Create user</button></div>
+      <div id="uErr" class="err"></div>
+    </div>
+    <div class="card"><h2>Users</h2><div class="scroll"><table id="users"></table></div></div>
+    <div class="card"><h2>Roles</h2><div class="scroll"><table id="roles"></table></div></div>
+  </section>
+
+  <section id="tab-audit" class="tab hide">
+    <div class="card"><h2>Audit trail</h2><div class="scroll"><table id="audit"></table></div></div>
+  </section>
+
+  <section id="tab-changes" class="tab hide">
+    <div class="card hide" id="syscard">
+      <h2>Update get.image</h2>
+      <p class="mute">Owners only. Pulls the latest version, installs what changed, checks the new version starts (and rolls back if it does not), then restarts. Takes about 10–30 seconds; apps retry by themselves and queued jobs are kept. Not while an image is being made.</p>
+      <p id="sysver"></p>
+      <ul id="syswait"></ul>
+      <div class="bar"><button class="btn" id="syscheck">Check for updates</button><button class="btn primary hide" id="sysgo">Update now</button><span id="sysmsg" class="mute"></span></div>
+    </div>
+    <div class="card">
+      <h2>Changelog</h2>
+      <p class="mute">Every version this server has run: updates from this page and from the terminal are both recorded.</p>
+      <div id="clog"></div>
+    </div>
+  </section>
+
+  <section id="tab-account" class="tab hide">
+    <div class="card" style="max-width:480px">
+      <h2>Change your password</h2>
+      <label for="pwCur">Current password</label><input id="pwCur" type="password" autocomplete="current-password">
+      <label for="pwNew">New password (10+ characters)</label><input id="pwNew" type="password" autocomplete="new-password">
+      <div class="bar" style="margin-top:12px"><button class="btn primary" id="pwGo">Change</button></div>
+      <div id="pwOut" class="err"></div>
     </div>
   </section>
 </main>
+
+<dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
+
 <script>
-const $ = (s, r = document) => r.querySelector(s);
-const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const $ = id => document.getElementById(id);
+const h = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === false || v == null) continue;
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) e.append(k instanceof Node ? k : document.createTextNode(k ?? ""));
+  return e;
+};
+const form = obj => { const f = new FormData(); for (const [k, v] of Object.entries(obj)) if (v != null) f.append(k, v); return f; };
+async function call(url, opts = {}) {
+  const r = await fetch(url, { ...opts, headers: { "X-Requested-With": "get-image", ...(opts.headers || {}) } });
+  if (r.status === 401 && !url.endsWith("/login")) { show(false); throw new Error("Signed out."); }
+  if (!r.ok) {
+    let msg = r.statusText;
+    try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : (j.detail || []).map(d => d.msg).join("; ") || JSON.stringify(j); } catch {}
+    throw new Error(msg);
+  }
+  return r.status === 204 ? null : r.json();
+}
+const api = (path, opts) => call("/admin/api" + path, opts);
+const pill = (s, cls) => h("span", { class: "pill " + (cls || s) }, s);
+const when = t => t ? new Date(t).toLocaleString() : "";
+const ago = t => {
+  if (!t) return "never";
+  const s = Math.round((Date.now() - new Date(t)) / 1000);
+  return s < 60 ? s + " s ago" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago" : when(t);
+};
+const tbl = (el, head, rows, empty) => {
+  el.replaceChildren(h("thead", {}, h("tr", {}, head.map(x => h("th", {}, x)))),
+    h("tbody", {}, rows.length ? rows : h("tr", {}, h("td", { colspan: head.length, class: "mute" }, empty || "Nothing yet."))));
+};
+const showErr = (el, e) => { el.textContent = e ? e.message || String(e) : ""; };
+function ask(title, text, okLabel = "OK", danger = false) {
+  return new Promise(resolve => {
+    const f = $("dlgForm");
+    f.replaceChildren(h("h2", {}, title), h("p", {}, text),
+      h("div", { class: "bar" }, h("button", { class: "btn " + (danger ? "danger" : "primary"), value: "ok" }, okLabel),
+        h("button", { class: "btn", value: "cancel" }, "Cancel")));
+    $("dlg").onclose = () => resolve($("dlg").returnValue === "ok");
+    $("dlg").showModal();
+  });
+}
+function notice(title, ...body) {
+  const f = $("dlgForm");
+  f.replaceChildren(h("h2", {}, title), ...body, h("div", { class: "bar" }, h("button", { class: "btn primary", value: "ok" }, "OK")));
+  $("dlg").onclose = null;
+  $("dlg").showModal();
+}
 const PRESETS = { professional_portrait: "Professional portrait", white_background: "White background", custom_edit: "Own edit", generate: "New image" };
 
-async function api(path, opts = {}) {
-  const r = await fetch("/admin/api" + path, { ...opts, headers: { "X-Requested-With": "get-image", ...(opts.headers || {}) } });
-  if (r.status === 401 || r.status === 403) throw new Error("Your sign-in has ended: reload the page to sign in again.");
-  const body = r.status === 204 ? null : await r.json().catch(() => null);
-  if (!r.ok) throw new Error((body && body.detail) || ("Request failed (" + r.status + ")"));
-  return body;
-}
-function showError(msg) { const e = $("#error"); e.textContent = msg || ""; e.hidden = !msg; }
-function when(iso) { return iso ? new Date(iso).toLocaleString() : "never"; }
-function statusTag(s) { return el("span", s, "tag " + (s === "succeeded" ? "ok" : s === "failed" ? "bad" : s === "cancelled" ? "" : "warn")); }
+let me = { perms: [] };
+const may = p => me.perms.includes(p);
+const TAB_PERM = { overview: "overview.view", apps: "overview.view", try: "try.use", jobs: "jobs.view", users: "users.manage", audit: "audit.view" };
+let tab = "overview";
 
-document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => {
-  document.querySelectorAll("nav button").forEach((x) => x.setAttribute("aria-selected", x === b));
-  document.querySelectorAll("[data-panel]").forEach((p) => { p.hidden = p.dataset.panel !== b.dataset.tab; });
-  showError("");
-  if (b.dataset.tab === "clients") loadClients().catch((e) => showError(e.message));
-  if (b.dataset.tab === "jobs") loadJobs().catch((e) => showError(e.message));
-  if (b.dataset.tab === "try") loadResults().catch((e) => showError(e.message));
-  if (b.dataset.tab === "people") loadPeople().catch((e) => showError(e.message));
-}));
-
-// --- API clients ---
-async function loadClients() {
-  const o = await api("/overview");
-  $("#who").textContent = o.user + (o.role === "owner" ? "" : " · " + o.role);
-  const canChange = o.role === "owner" || o.role === "admin";
-  $("#client-new").hidden = !canChange; $("#people-tab").hidden = o.role !== "owner";
-  const stats = $("#stats"); stats.replaceChildren();
-  const add = (v, label) => { const d = el("div", null, "stat"); d.append(el("b", String(v)), el("span", label)); stats.append(d); };
-  add(o.stats.jobs, "jobs from apps"); add(o.stats.today, "in the last 24 h"); add(o.stats.failed, "failed");
-  add(o.stats.avg_seconds == null ? "–" : o.stats.avg_seconds + " s", "per image"); add(o.stats.active, "waiting or running");
-  const tb = $("#clients"); tb.replaceChildren();
-  for (const c of o.clients) {
-    const tr = el("tr");
-    tr.append(el("td", c.name));
-    const key = el("td");
-    if (c.from_config) key.append(el("span", "server config", "tag")); else key.append(el("code", c.key_prefix + "…"));
-    tr.append(key, el("td", String(c.jobs)), el("td", String(c.failed)), el("td", when(c.last_used_at)));
-    const act = el("td");
-    if (c.from_config) act.append(el("span", "active", "tag ok"));
-    else if (c.active && !canChange) act.append(el("span", "active", "tag ok"));
-    else if (c.active) { const rev = el("button", "Revoke", "danger"); rev.addEventListener("click", () => revoke(c)); act.append(rev); }
-    else act.append(el("span", "revoked", "tag bad"));
-    tr.append(act); tb.append(tr);
-  }
-  $("#clients-empty").hidden = o.clients.length > 0;
-  const ab = $("#audit"); ab.replaceChildren();
-  for (const e of o.audit) { const tr = el("tr"); tr.append(el("td", when(e.at)), el("td", e.action), el("td", e.target || ""), el("td", e.by || ""), el("td", e.origin || "")); ab.append(tr); }
+async function loadMe() {
+  try { me = await call("/admin/session/me"); return !!me.role; } catch { me = { perms: [] }; return false; }
 }
-$("#client-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault(); showError("");
-  const fd = new FormData(); fd.append("name", $("#c-name").value.trim().toLowerCase());
-  try {
-    const c = await api("/clients", { method: "POST", body: fd });
-    const box = $("#new-key"); box.replaceChildren(el("strong", "API key for " + c.name));
-    box.append(el("p", "Copy it now and store it in the app's server secrets. It is not shown again.", "small muted"));
-    const p = el("p"); p.append(el("code", c.api_key)); box.append(p); box.hidden = false;
-    $("#c-name").value = ""; await loadClients();
-  } catch (e) { showError(e.message); }
-});
-async function revoke(c) {
-  if (!confirm("Revoke " + c.name + "? Its key stops working at once.")) return;
-  try { await api("/clients/" + c.id, { method: "DELETE" }); $("#new-key").hidden = true; await loadClients(); } catch (e) { showError(e.message); }
+async function signOut() {
+  await fetch("/admin/session/logout", { method: "POST", headers: { "X-Requested-With": "get-image" } }).catch(() => {});
+  me = { perms: [] }; tab = "overview"; show(false);
 }
-
-// --- People ---
-async function loadPeople() {
-  const r = await api("/people");
-  const tb = $("#people"); tb.replaceChildren();
-  for (const email of r.owners) {
-    const tr = el("tr"); const role = el("td"); role.append(el("span", "owner", "tag ok"));
-    tr.append(el("td", email), role, el("td", ""), el("td", "server config", "muted small"), el("td")); tb.append(tr);
-  }
-  for (const x of r.people) {
-    const tr = el("tr");
-    const role = el("td"); const sel = el("select"); sel.style.width = "auto"; sel.style.padding = "4px 8px";
-    for (const v of ["viewer", "admin"]) sel.append(new Option(v === "admin" ? "Admin" : "Viewer", v, false, v === x.role));
-    sel.addEventListener("change", () => savePerson(x.email, sel.value).catch((e) => { showError(e.message); loadPeople(); }));
-    role.append(sel);
-    const act = el("td"); const rm = el("button", "Remove", "danger");
-    rm.addEventListener("click", async () => {
-      if (!confirm("Remove " + x.email + "? They lose access on their next click.")) return;
-      try { await api("/people/" + encodeURIComponent(x.email), { method: "DELETE" }); await loadPeople(); } catch (e) { showError(e.message); }
-    });
-    act.append(rm);
-    tr.append(el("td", x.email), role, el("td", when(x.last_seen_at)), el("td", when(x.added_at) + " by " + x.added_by, "small")); tr.append(act);
-    tb.append(tr);
-  }
+function show(signedIn) {
+  $("login").classList.toggle("hide", signedIn);
+  $("nav").classList.toggle("hide", !signedIn);
+  $("whoami").textContent = signedIn ? `${me.username} · ${me.role}` : "";
+  $("signOutTop").classList.toggle("hide", !signedIn);
+  if (!signedIn) { document.querySelectorAll(".tab").forEach(t => t.classList.add("hide")); return; }
+  document.querySelectorAll("#nav button").forEach(b => { const p = TAB_PERM[b.dataset.tab]; b.classList.toggle("hide", !!p && !may(p)); });
+  if (TAB_PERM[tab] && !may(TAB_PERM[tab])) tab = "account";
+  go(tab);
 }
-async function savePerson(email, role) {
-  const fd = new FormData(); fd.append("email", email); fd.append("role", role);
-  await api("/people", { method: "POST", body: fd });
-}
-$("#person-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault(); showError("");
-  try { await savePerson($("#p-email").value.trim(), $("#p-role").value); $("#p-email").value = ""; await loadPeople(); }
-  catch (e) { showError(e.message); }
-});
-$("#console-url").textContent = location.origin + "/admin";
-
-// --- Try it ---
-function presetChanged() {
-  const p = $("#t-preset").value;
-  $("#t-file-box").hidden = p === "generate";
-  $("#t-prompt-box").hidden = !(p === "custom_edit" || p === "generate");
-  $("#t-prompt-label").textContent = p === "generate" ? "Describe the image" : "What to change";
-  $("#t-prompt").placeholder = p === "generate" ? "A red bicycle against a white wall" : "Make the background light grey";
-}
-$("#t-preset").addEventListener("change", presetChanged);
-$("#t-file").addEventListener("change", () => {
-  const f = $("#t-file").files[0], img = $("#t-preview");
-  if (img.src) URL.revokeObjectURL(img.src);
-  if (f) { img.src = URL.createObjectURL(f); img.hidden = false; } else { img.removeAttribute("src"); img.hidden = true; }
-});
-$("#try-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault(); showError("");
-  const preset = $("#t-preset").value, fd = new FormData();
-  fd.append("preset", preset);
-  if (preset !== "generate") {
-    const f = $("#t-file").files[0]; if (!f) return showError("Choose a photo first.");
-    if (f.size > 10 * 1024 * 1024) return showError("That photo is larger than 10 MB.");
-    fd.append("image", f);
-  }
-  if (!$("#t-prompt-box").hidden) {
-    const text = $("#t-prompt").value.trim(); if (!text) return showError("Write what you want first.");
-    fd.append("prompt", text);
-  }
-  $("#t-go").disabled = true;
-  try { await api("/try", { method: "POST", body: fd }); await loadResults(); }
-  catch (e) { showError(e.message); }
-  finally { $("#t-go").disabled = false; }
-});
 let polling = null;
+function go(t) {
+  tab = t; clearTimeout(polling);
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  document.querySelectorAll(".tab").forEach(s => s.classList.toggle("hide", s.id !== "tab-" + t));
+  ({ overview: loadOverview, apps: loadApps, try: loadResults, jobs: loadJobs, users: loadUsers, audit: loadAudit, changes: loadChanges })[t]?.()
+    .catch(e => notice("Could not load", h("p", {}, e.message)));
+}
+$("nav").addEventListener("click", e => { if (e.target.dataset.tab) go(e.target.dataset.tab); });
+
+$("loginForm").addEventListener("submit", async e => {
+  e.preventDefault(); showErr($("loginErr"));
+  try { await call("/admin/session/login", { method: "POST", body: form({ username: $("lu").value, password: $("lp").value, remember: $("lr").checked }) }); }
+  catch (err) { showErr($("loginErr"), err); return; }
+  $("lp").value = "";
+  if (await loadMe()) show(true);
+});
+$("signOutTop").onclick = signOut;
+
+// --- overview -------------------------------------------------------------------------
+let overviewCache = null;
+async function loadOverview() {
+  const o = overviewCache = await api("/overview");
+  const s = o.stats;
+  $("stats").replaceChildren(...[[s.jobs, "jobs from apps"], [s.today, "last 24 h"], [s.succeeded, "succeeded"], [s.failed, "failed"],
+    [s.avg_seconds == null ? "–" : s.avg_seconds + " s", "per image"], [s.active, "waiting or running"]]
+    .map(([v, l]) => h("div", { class: "stat" }, h("b", {}, String(v)), h("span", { class: "mute" }, l))));
+  $("ovModel").replaceChildren(pill(o.model_cli_available ? "ready" : "not installed", o.model_cli_available ? "on" : "failed"),
+    " FLUX.2 Klein 4B on this Mac mini (4-bit, MFLUX)");
+  tbl($("ovApps"), ["App", "Jobs", "Failed", "Last used", ""], o.clients.filter(c => c.active).map(c => h("tr", {},
+    h("td", {}, c.name), h("td", {}, String(c.jobs)), h("td", {}, String(c.failed)), h("td", { class: "nowrap" }, ago(c.last_used_at)),
+    h("td", {}, c.from_config ? pill("server config", "config") : ""))), "No apps yet. Link one under Apps.");
+}
+
+// --- apps -----------------------------------------------------------------------------
+async function loadApps() {
+  $("appNew").classList.toggle("hide", !may("clients.manage"));
+  const o = await api("/overview");
+  tbl($("apps"), ["App", "Key", "Jobs", "Failed", "Last used", ""], o.clients.map(c => h("tr", {},
+    h("td", {}, c.name),
+    h("td", {}, c.from_config ? pill("server config", "config") : h("span", { class: "mono" }, c.key_prefix + "…")),
+    h("td", {}, String(c.jobs)), h("td", {}, String(c.failed)), h("td", { class: "nowrap" }, ago(c.last_used_at)),
+    h("td", { class: "acts" }, c.from_config ? pill("active") : !c.active ? pill("revoked") : may("clients.manage") ?
+      h("button", { class: "btn danger", onclick: async () => {
+        if (await ask("Revoke this app?", `${c.name}'s key stops working at once. Its history is kept.`, "Revoke", true))
+          api("/clients/" + c.id, { method: "DELETE" }).then(() => { $("aKey").replaceChildren(); loadApps(); }).catch(e => notice("Not revoked", h("p", {}, e.message)));
+      } }, "Revoke") : pill("active")))), "No apps yet.");
+}
+$("aGo").onclick = async () => {
+  showErr($("aErr"));
+  try {
+    const c = await api("/clients", { method: "POST", body: form({ name: $("aName").value.trim().toLowerCase() }) });
+    $("aKey").replaceChildren(h("div", { class: "secret" }, h("b", {}, `API key for ${c.name}`),
+      h("p", { class: "mute" }, "Copy it now. It is not shown again."), h("p", { class: "mono" }, c.api_key)));
+    $("aName").value = ""; loadApps();
+  } catch (e) { showErr($("aErr"), e); }
+};
+document.querySelectorAll("[data-snippet]").forEach(p => { p.textContent = p.textContent.replaceAll("{BASE}", location.origin); });
+
+// --- try it ---------------------------------------------------------------------------
+function presetChanged() {
+  const p = $("tPreset").value;
+  $("tFileBox").classList.toggle("hide", p === "generate");
+  $("tPreview").classList.toggle("hide", p === "generate" || !$("tPreview").src);
+  $("tPromptBox").classList.toggle("hide", !(p === "custom_edit" || p === "generate"));
+  $("tPromptLabel").textContent = p === "generate" ? "Describe the image" : "What to change";
+  $("tPrompt").placeholder = p === "generate" ? "A red bicycle against a white wall" : "Make the background light grey";
+}
+$("tPreset").onchange = presetChanged;
+$("tFile").onchange = () => {
+  const f = $("tFile").files[0], img = $("tPreview");
+  if (img.src) URL.revokeObjectURL(img.src);
+  if (f) { img.src = URL.createObjectURL(f); img.classList.remove("hide"); } else { img.removeAttribute("src"); img.classList.add("hide"); }
+};
+$("tGo").onclick = async () => {
+  showErr($("tErr"));
+  const preset = $("tPreset").value, body = { preset };
+  if (preset !== "generate") {
+    const f = $("tFile").files[0]; if (!f) return showErr($("tErr"), new Error("Choose a photo first."));
+    if (f.size > 10 * 1024 * 1024) return showErr($("tErr"), new Error("That photo is larger than 10 MB."));
+    body.image = f;
+  }
+  if (preset === "custom_edit" || preset === "generate") {
+    const t = $("tPrompt").value.trim(); if (!t) return showErr($("tErr"), new Error("Write what you want first."));
+    body.prompt = t;
+  }
+  $("tGo").disabled = true;
+  try { await api("/try", { method: "POST", body: form(body) }); await loadResults(); }
+  catch (e) { showErr($("tErr"), e); }
+  finally { $("tGo").disabled = false; }
+};
 async function loadResults() {
   const r = await api("/try");
-  const box = $("#results"); box.replaceChildren();
-  for (const j of r.jobs) {
-    const card = el("div", null, "result");
-    if (j.result) { const img = el("img"); img.src = j.result; img.alt = PRESETS[j.preset] + " result"; img.loading = "lazy"; card.append(img); }
-    else card.append(el("div", j.status === "failed" ? "The model could not make this image." : "Working… this can take a few minutes.", "ph"));
-    const head = el("p"); head.append(statusTag(j.status), " ", el("span", PRESETS[j.preset] || j.preset, "small")); card.append(head);
-    card.append(el("p", when(j.created_at), "muted small"));
-    const act = el("p");
-    if (j.result) { const a = el("a", "Download", "small"); a.href = j.result; a.download = "get-image-" + j.id.slice(0, 8) + ".png"; act.append(a, " "); }
-    if (j.status !== "running") { const del = el("button", "Delete", "danger"); del.addEventListener("click", async () => {
-      if (!confirm("Delete this result?")) return;
-      try { await api("/try/" + j.id, { method: "DELETE" }); await loadResults(); } catch (e) { showError(e.message); } }); act.append(del); }
-    card.append(act); box.append(card);
-  }
-  $("#results-empty").hidden = r.jobs.length > 0;
+  $("results").replaceChildren(...r.jobs.map(j => h("div", { class: "result" },
+    j.result ? h("img", { src: j.result, alt: (PRESETS[j.preset] || j.preset) + " result", loading: "lazy" })
+             : h("div", { class: "ph" }, j.status === "failed" ? "The model could not make this image." : "Working… this can take a few minutes."),
+    h("p", {}, pill(j.status), " ", h("span", {}, PRESETS[j.preset] || j.preset)),
+    h("p", { class: "mute" }, when(j.created_at)),
+    h("p", { class: "bar" },
+      j.result ? h("a", { class: "btn", href: j.result, download: `get-image-${j.id.slice(0, 8)}.png` }, "Download") : "",
+      j.status !== "running" ? h("button", { class: "btn danger", onclick: async () => {
+        if (await ask("Delete this result?", "The image is deleted from the Mac mini.", "Delete", true))
+          api("/try/" + j.id, { method: "DELETE" }).then(loadResults).catch(e => notice("Not deleted", h("p", {}, e.message)));
+      } }, "Delete") : ""))));
+  $("resultsEmpty").classList.toggle("hide", r.jobs.length > 0);
   clearTimeout(polling);
-  if (r.jobs.some((j) => j.status === "queued" || j.status === "running") && !$('[data-panel="try"]').hidden)
-    polling = setTimeout(() => loadResults().catch((e) => showError(e.message)), 3000);
+  if (tab === "try" && r.jobs.some(j => j.status === "queued" || j.status === "running")) polling = setTimeout(() => loadResults().catch(() => {}), 3000);
 }
 
-// --- Jobs ---
+// --- jobs -----------------------------------------------------------------------------
 async function loadJobs() {
   const r = await api("/jobs");
-  const tb = $("#jobs"); tb.replaceChildren();
-  for (const j of r.jobs) {
-    const tr = el("tr");
-    const id = el("td"); id.append(el("code", j.id.slice(0, 12))); tr.append(id, el("td", j.client));
-    const st = el("td"); st.append(statusTag(j.status));
-    tr.append(el("td", PRESETS[j.preset] || j.preset), st, el("td", j.seconds == null ? "" : j.seconds + " s"), el("td", when(j.created_at)));
-    tb.append(tr);
-  }
-  $("#jobs-empty").hidden = r.jobs.length > 0;
+  tbl($("jobs"), ["Job", "App", "What", "Status", "Took", "Created"], r.jobs.map(j => h("tr", {},
+    h("td", { class: "mono" }, j.id.slice(0, 12)), h("td", {}, j.client), h("td", {}, PRESETS[j.preset] || j.preset),
+    h("td", {}, pill(j.status)), h("td", { class: "nowrap" }, j.seconds == null ? "" : j.seconds + " s"), h("td", { class: "nowrap" }, when(j.created_at)))),
+    "No jobs yet. Jobs appear when an app calls POST /v1/jobs.");
 }
 
-document.querySelectorAll("[data-snippet]").forEach((p) => { p.textContent = p.textContent.replace("{BASE}", location.origin); });
-fetch("/health").then((r) => r.json()).then((h) => {
-  const ok = h.status === "ok" && h.model_cli_available;
-  $("#health").replaceChildren(el("span", null, "dot " + (ok ? "ok" : "bad")),
-    document.createTextNode(ok ? "model ready · " + h.model : "model tool not installed"));
-}).catch(() => { $("#health").textContent = "server unreachable"; });
+// --- users ----------------------------------------------------------------------------
+async function loadUsers() {
+  const u = await api("/users");
+  $("uRole").replaceChildren(...Object.keys(u.roles).map(k => h("option", { value: k, selected: k === "operator" }, k)));
+  tbl($("users"), ["User", "Role", "Last sign-in", ""], u.users.map(x => h("tr", {},
+    h("td", {}, x.username),
+    h("td", {}, h("select", { onchange: e => api(`/users/${encodeURIComponent(x.username)}`, { method: "PATCH", body: form({ role: e.target.value }) })
+        .then(loadUsers).catch(err => { notice("Not changed", h("p", {}, err.message)); loadUsers(); }) },
+      Object.keys(u.roles).map(k => h("option", { value: k, selected: k === x.role }, k)))),
+    h("td", { class: "nowrap" }, when(x.last_login_at) || "never"),
+    h("td", { class: "acts" },
+      h("button", { class: "btn", onclick: () => resetPassword(x.username) }, "New password"),
+      x.username === me.username ? "" : h("button", { class: "btn danger", onclick: async () => {
+        if (await ask("Delete user?", `${x.username} can no longer sign in.`, "Delete", true))
+          api(`/users/${encodeURIComponent(x.username)}`, { method: "DELETE" }).then(loadUsers).catch(e => notice("Not deleted", h("p", {}, e.message)));
+      } }, "Delete")))));
+  tbl($("roles"), ["Role", "What it can do"], Object.entries(u.roles).map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", {}, v))));
+}
+function resetPassword(username) {
+  const input = h("input", { type: "password", autocomplete: "new-password", minlength: 10 });
+  const f = $("dlgForm"), err = h("div", { class: "err" });
+  f.replaceChildren(h("h2", {}, `New password for ${username}`), h("label", {}, "Password (10+ characters)"), input, err,
+    h("div", { class: "bar", style: "margin-top:12px" },
+      h("button", { class: "btn primary", type: "button", onclick: async () => {
+        try { await api(`/users/${encodeURIComponent(username)}`, { method: "PATCH", body: form({ password: input.value }) }); $("dlg").close(); }
+        catch (e) { showErr(err, e); }
+      } }, "Set password"), h("button", { class: "btn", value: "cancel" }, "Cancel")));
+  $("dlg").onclose = null; $("dlg").showModal();
+}
+$("uGo").onclick = async () => {
+  showErr($("uErr"));
+  try {
+    await api("/users", { method: "POST", body: form({ username: $("uName").value.trim(), password: $("uPass").value, role: $("uRole").value }) });
+    $("uName").value = $("uPass").value = ""; loadUsers();
+  } catch (e) { showErr($("uErr"), e); }
+};
+
+// --- audit ----------------------------------------------------------------------------
+async function loadAudit() {
+  const r = await api("/audit");
+  tbl($("audit"), ["When", "What", "Detail", "By", "From"], r.events.map(e => h("tr", {},
+    h("td", { class: "nowrap" }, when(e.at)), h("td", {}, e.action), h("td", {}, e.target || ""), h("td", {}, e.by || ""), h("td", { class: "mono" }, e.origin || ""))));
+}
+
+// --- changelog and update -------------------------------------------------------------
+const changeList = cs => (cs || []).map(c => h("li", {}, h("b", {}, c.subject), " ", h("span", { class: "mute" }, `${c.commit} · ${when(c.date)}`),
+  c.details ? h("details", {}, h("summary", { class: "mute" }, "details"), h("pre", { class: "body" }, c.details)) : ""));
+async function loadChanges() {
+  $("syscard").classList.toggle("hide", !may("system.update"));
+  const d = await api("/changelog");
+  const v = d.current || {};
+  $("sysver").textContent = v.commit ? `Running ${v.commit} (${v.branch}) · ${v.subject} · ${when(v.date)}` : "Version unknown (not a git checkout).";
+  $("clog").replaceChildren(...(d.entries.length ? d.entries.map(e => h("div", { class: "card", style: "margin:10px 0" },
+    h("p", { style: "margin-top:0" }, pill(e.status, e.status === "failed" ? "failed" : "updated"), " ",
+      h("b", {}, e.status === "failed" ? "Update failed" : e.from ? `${e.from} → ${e.to}` : `Version ${e.to}`), " ",
+      h("span", { class: "mute" }, `${when(e.at)} · ${e.how}${e.by ? " by " + e.by : ""}`)),
+    e.error ? h("pre", { class: "body" }, e.error) : "",
+    e.changes?.length ? h("ul", {}, changeList(e.changes)) : h("p", { class: "mute" }, e.status === "failed" ? "Nothing changed: the previous version kept running." : "No change details."))) :
+    [h("p", { class: "mute" }, "Nothing recorded yet.")]));
+}
+$("syscheck").onclick = async () => {
+  $("sysmsg").textContent = "Checking…"; $("sysgo").classList.add("hide"); $("syswait").replaceChildren();
+  try {
+    const s = await api("/system");
+    $("syswait").replaceChildren(...changeList(s.waiting));
+    $("sysmsg").textContent = s.updatable ? `${s.waiting.length} change(s) waiting.` : (s.reason || "Up to date.");
+    $("sysgo").classList.toggle("hide", !s.updatable);
+  } catch (e) { $("sysmsg").textContent = "Failed: " + e.message; }
+};
+$("sysgo").onclick = async () => {
+  if (!await ask("Update get.image now?", "It installs the changes listed, checks the new version starts, and restarts (about 10–30 seconds).", "Update now")) return;
+  $("sysgo").disabled = true; $("sysmsg").textContent = "Updating… (installing and checking the new version)";
+  try {
+    const r = await api("/system/update", { method: "POST" });
+    $("sysmsg").textContent = `Updated ${r.from} → ${r.to}. Restarting…`;
+    await new Promise(res => setTimeout(res, 3000));
+    for (let i = 0; i < 60; i++) {
+      try { if ((await fetch("/health", { cache: "no-store" })).ok) { location.reload(); return; } } catch {}
+      await new Promise(res => setTimeout(res, 2000));
+    }
+    $("sysmsg").textContent = "get.image has not come back after 2 minutes: check ~/Library/Logs/get-image/api.log on the Mac mini.";
+  } catch (e) { $("sysmsg").textContent = "Update failed, nothing changed: " + e.message; loadChanges(); }
+  finally { $("sysgo").disabled = false; }
+};
+
+// --- account --------------------------------------------------------------------------
+$("pwGo").onclick = async () => {
+  try {
+    await api("/account/password", { method: "POST", body: form({ current: $("pwCur").value, new: $("pwNew").value }) });
+    $("pwOut").textContent = "Password changed."; $("pwOut").className = "mute"; $("pwCur").value = $("pwNew").value = "";
+  } catch (e) { $("pwOut").textContent = e.message; $("pwOut").className = "err"; }
+};
+
 presetChanged();
-loadClients().catch((e) => showError(e.message));
+setInterval(() => { if (tab === "overview" && me.role && !document.hidden) loadOverview().catch(() => {}); }, 15000);
+loadMe().then(ok => show(ok));
 </script>
 </body>
 </html>

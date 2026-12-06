@@ -72,7 +72,7 @@ def test_job_lifecycle(env):
         result = client.get(path + "/image", headers=A)
         assert result.status_code == 200
         assert result.headers["X-AI-Generated"] == "true"
-        assert Image.open(io.BytesIO(result.content)).size == (700, 900)
+        assert Image.open(io.BytesIO(result.content)).size == (896, 1152)
         assert calls[0][0] == "mflux-generate-flux2-edit"
         assert not (tmp_path / job / "input.png").exists()
         assert client.delete(path, headers=B).status_code == 404
@@ -93,6 +93,7 @@ def test_generate_without_image(env):
         assert "--image-paths" not in cmd
         assert "--prompt=a red bicycle" in cmd
         assert Image.open(io.BytesIO(client.get(path + "/image", headers=A).content)).size == (768, 992)
+        assert cmd[cmd.index("--quantize") + 1] == "8" and cmd[cmd.index("--width") + 1] == "1024"
 
 
 @pytest.mark.parametrize("data, files", [
@@ -214,13 +215,14 @@ def test_run_model_reports_failure(tmp_path):
         service.run_model(["false"], tmp_path)
 
 
-# --- Console at /admin, behind Cloudflare Access ---
+# --- Console at /admin: Cloudflare Access in front, then username and password ---
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 import jwt as pyjwt
 
 TEAM, AUD = "team.cloudflareaccess.com", "aud-tag-123"
 SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+CHANGE = {"X-Requested-With": "get-image"}
 
 
 class FakeJwks:
@@ -230,167 +232,220 @@ class FakeJwks:
         return K()
 
 
-def access_token(email="owner@example.com", aud=AUD, iss=f"https://{TEAM}", exp=3600, key=SIGNING_KEY):
+def access_token(aud=AUD, iss=f"https://{TEAM}", exp=3600, key=SIGNING_KEY):
     now = int(time.time())
-    return pyjwt.encode({"email": email, "aud": [aud], "iss": iss, "iat": now, "exp": now + exp}, key, algorithm="RS256")
+    return pyjwt.encode({"email": "owner@example.com", "aud": [aud], "iss": iss, "iat": now, "exp": now + exp},
+                        key, algorithm="RS256")
 
 
-def signed_in(email="owner@example.com", changing=False):
-    h = {"Cf-Access-Jwt-Assertion": access_token(email)}
-    if changing:
-        h["X-Requested-With"] = "get-image"
-    return h
+def add_user(name, role, password="correct horse battery"):
+    service.setup_storage()
+    with service.db() as c:
+        c.execute("INSERT INTO admin_users VALUES (?,?,?,?,NULL)", (name, service.hash_password(password), role, time.time()))
+
+
+def console_client(access=True):
+    """A browser: HTTPS (the session cookie is Secure) and, when asked, the header Access adds."""
+    client = TestClient(service.app, base_url="https://image.test")
+    if access:
+        client.headers["Cf-Access-Jwt-Assertion"] = access_token()
+    return client
+
+
+def login(client, name, password="correct horse battery", remember=False):
+    return client.post("/admin/session/login", headers=CHANGE,
+                       data={"username": name, "password": password, "remember": str(remember).lower()})
 
 
 @pytest.fixture
 def console(env, monkeypatch):
     monkeypatch.setenv("GET_IMAGE_ACCESS_TEAM", TEAM)
     monkeypatch.setenv("GET_IMAGE_ACCESS_AUD", AUD)
-    monkeypatch.setenv("GET_IMAGE_CONSOLE_OWNERS", "Owner@Example.com")
     monkeypatch.setattr(service, "access_jwks", lambda team: FakeJwks())
+    monkeypatch.setattr(service, "FAILED_LOGINS", {})
+    add_user("kabeer", "owner")
     return env
 
 
-def test_console_hidden_without_access_config(env):
-    with TestClient(service.app) as client:
-        assert client.get("/admin", headers=signed_in()).status_code == 404
-        assert client.get("/admin/api/overview", headers=signed_in()).status_code == 404
-
-
-def test_console_requires_valid_access_token(console):
+def test_access_token_checked_before_anything(console):
     other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    with TestClient(service.app) as client:
+    with console_client(access=False) as client:
         assert client.get("/admin").status_code == 403
+        assert login(client, "kabeer").status_code == 403
         for bad in (access_token(aud="other-app"), access_token(iss="https://evil.example"),
                     access_token(exp=-60), access_token(key=other_key), "not-a-token"):
             assert client.get("/admin", headers={"Cf-Access-Jwt-Assertion": bad}).status_code == 403
-        page = client.get("/admin", headers=signed_in())
-        assert page.status_code == 200
-        assert "GET IMAGE" in page.text
+        # The app API is not behind Access.
+        assert client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).status_code == 202
+
+
+def test_sign_in_and_out(console):
+    with console_client() as client:
+        page = client.get("/admin")
+        assert page.status_code == 200 and "get<span>.image</span>" in page.text
         assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
-        assert client.get("/admin/api/overview", headers=signed_in()).json()["user"] == "owner@example.com"
+        assert client.get("/admin/session/me").status_code == 401
+        assert client.get("/admin/api/overview").status_code == 401
+        assert login(client, "kabeer", "wrong password!").status_code == 401
+        assert login(client, "nobody").status_code == 401
+        # Sign-in needs the console's own header, so other sites cannot post it.
+        assert client.post("/admin/session/login", data={"username": "kabeer", "password": "correct horse battery"}).status_code == 403
+        r = login(client, "kabeer")
+        assert r.status_code == 200 and r.json()["role"] == "owner"
+        cookie = r.headers["set-cookie"].lower()
+        assert "httponly" in cookie and "secure" in cookie and "samesite=strict" in cookie and "path=/admin" in cookie
+        assert "max-age" not in cookie
+        me = client.get("/admin/session/me").json()
+        assert me["username"] == "kabeer" and "users.manage" in me["perms"]
+        assert "max-age=2592000" in login(client, "kabeer", remember=True).headers["set-cookie"].lower()
+        assert client.post("/admin/session/logout", headers=CHANGE).status_code == 200
+        assert client.get("/admin/session/me").status_code == 401
 
 
-def test_console_clients_create_use_revoke(console):
-    with TestClient(service.app) as client:
-        # Changes need the console's own header, so other sites cannot make them.
-        assert client.post("/admin/api/clients", headers=signed_in(), data={"name": "get.apad"}).status_code == 403
-        assert client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "Bad Name!"}).status_code == 400
-        assert client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "get.ride"}).status_code == 400
-        made = client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "get.apad"})
+def test_forged_or_expired_session_rejected(console):
+    with console_client() as client:
+        value, _ = service.make_session("kabeer", False)
+        name, exp, sig = value.split("|")
+        for bad in (f"kabeer|{int(exp) + 999}|{sig}", f"admin|{exp}|{sig}", "kabeer|1|" + sig, "garbage"):
+            client.cookies.set(service.SESSION_COOKIE, bad, domain="image.test", path="/admin")
+            assert client.get("/admin/session/me").status_code == 401
+        client.cookies.set(service.SESSION_COOKIE, value, domain="image.test", path="/admin")
+        assert client.get("/admin/session/me").status_code == 200
+
+
+def test_too_many_wrong_passwords(console):
+    with console_client() as client:
+        for _ in range(10):
+            assert login(client, "kabeer", "wrong password!").status_code == 401
+        assert login(client, "kabeer").status_code == 429
+
+
+def test_users_roles_and_permissions(console):
+    with console_client() as owner, console_client() as op, console_client() as aud:
+        login(owner, "kabeer")
+        mk = lambda **d: owner.post("/admin/api/users", headers=CHANGE, data=d)
+        assert mk(username="x", password="correct horse battery", role="operator").status_code == 400
+        assert mk(username="ops", password="short", role="operator").status_code == 400
+        assert mk(username="ops", password="correct horse battery", role="king").status_code == 400
+        assert mk(username="ops", password="correct horse battery", role="operator").status_code == 201
+        assert mk(username="ops", password="correct horse battery", role="operator").status_code == 409
+        assert mk(username="audit", password="correct horse battery", role="auditor").status_code == 201
+        users = owner.get("/admin/api/users").json()
+        assert [u["username"] for u in users["users"]] == ["kabeer", "ops", "audit"]
+        assert set(users["roles"]) == {"owner", "admin", "operator", "auditor"}
+        assert "password_hash" not in str(users)
+
+        login(op, "ops"); login(aud, "audit")
+        # Operator: Try it and jobs, no API keys, no users, no audit, no updates.
+        assert op.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x"}).status_code == 202
+        assert op.get("/admin/api/jobs").status_code == 200
+        assert op.post("/admin/api/clients", headers=CHANGE, data={"name": "nope"}).status_code == 403
+        assert op.get("/admin/api/users").status_code == 403
+        assert op.get("/admin/api/audit").status_code == 403
+        assert op.get("/admin/api/system").status_code == 403
+        # Auditor: read only.
+        assert aud.get("/admin/api/audit").status_code == 200
+        assert aud.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x"}).status_code == 403
+        # Role changes and deletions apply at once.
+        assert owner.patch("/admin/api/users/ops", headers=CHANGE, data={"role": "admin"}).status_code == 200
+        assert op.post("/admin/api/clients", headers=CHANGE, data={"name": "by.ops"}).status_code == 201
+        assert op.get("/admin/api/users").status_code == 403
+        assert owner.delete("/admin/api/users/ops", headers=CHANGE).status_code == 204
+        assert op.get("/admin/session/me").status_code == 401
+        # Keep at least one owner; you cannot delete yourself.
+        assert owner.delete("/admin/api/users/kabeer", headers=CHANGE).status_code == 400
+        assert owner.patch("/admin/api/users/kabeer", headers=CHANGE, data={"role": "admin"}).status_code == 400
+        # Password reset by the owner, then the user changes it themselves.
+        assert owner.patch("/admin/api/users/audit", headers=CHANGE, data={"password": "brand new password"}).status_code == 200
+        assert login(aud, "audit").status_code == 401
+        assert login(aud, "audit", "brand new password").status_code == 200
+        assert aud.post("/admin/api/account/password", headers=CHANGE, data={"current": "wrong", "new": "another password!"}).status_code == 400
+        assert aud.post("/admin/api/account/password", headers=CHANGE, data={"current": "brand new password", "new": "another password!"}).status_code == 200
+        assert login(aud, "audit", "another password!").status_code == 200
+        actions = [e["action"] for e in owner.get("/admin/api/audit").json()["events"]]
+        for a in ("user.created", "user.changed", "user.deleted", "user.password_changed", "client.created", "user.signed_in"):
+            assert a in actions
+
+
+def test_console_apps_create_use_revoke(console):
+    with console_client() as client:
+        login(client, "kabeer")
+        assert client.post("/admin/api/clients", data={"name": "get.apad"}).status_code == 403
+        assert client.post("/admin/api/clients", headers=CHANGE, data={"name": "Bad Name!"}).status_code == 400
+        assert client.post("/admin/api/clients", headers=CHANGE, data={"name": "get.ride"}).status_code == 400
+        made = client.post("/admin/api/clients", headers=CHANGE, data={"name": "get.apad"})
         assert made.status_code == 201
         key, cid = made.json()["api_key"], made.json()["id"]
-        assert client.post("/admin/api/clients", headers=signed_in(changing=True), data={"name": "get.apad"}).status_code == 409
+        assert client.post("/admin/api/clients", headers=CHANGE, data={"name": "get.apad"}).status_code == 409
         auth = {"Authorization": "Bearer " + key}
         job = client.post("/v1/jobs", headers=auth, data={"preset": "generate", "prompt": "secret prompt"})
         assert job.status_code == 202
         assert wait_done(client, "/v1/jobs/" + job.json()["id"], auth)["status"] == "succeeded"
-        overview = client.get("/admin/api/overview", headers=signed_in()).json()
+        overview = client.get("/admin/api/overview").json()
         apad = next(c for c in overview["clients"] if c["name"] == "get.apad")
-        assert apad["jobs"] == 1 and apad["key_prefix"] == key[:9]
-        assert "api_key" not in apad
+        assert apad["jobs"] == 1 and apad["key_prefix"] == key[:9] and "api_key" not in apad
         assert any(c["name"] == "get.ride" and c["from_config"] for c in overview["clients"])
         assert overview["stats"]["succeeded"] == 1
-        # Jobs list shows status, never the prompt.
-        jobs = client.get("/admin/api/jobs", headers=signed_in())
-        assert jobs.json()["jobs"][0]["client"] == "get.apad"
-        assert "secret prompt" not in jobs.text
-        assert client.delete("/admin/api/clients/" + cid, headers=signed_in(changing=True)).status_code == 204
+        jobs = client.get("/admin/api/jobs")
+        assert jobs.json()["jobs"][0]["client"] == "get.apad" and "secret prompt" not in jobs.text
+        assert client.delete("/admin/api/clients/" + cid, headers=CHANGE).status_code == 204
         assert client.get("/v1/jobs/" + job.json()["id"], headers=auth).status_code == 401
-        actions = [a["action"] for a in client.get("/admin/api/overview", headers=signed_in()).json()["audit"]]
-        assert actions == ["client.revoked", "client.created"]
 
 
-def test_console_try_it_is_private_per_person(console):
-    with TestClient(service.app) as client:
-        made = client.post("/admin/api/try", headers=signed_in(changing=True), data={"preset": "white_background"},
-                           files={"image": ("s.png", png(), "image/png")})
+def test_try_it_is_private_per_user(console):
+    add_user("ops", "operator")
+    with console_client() as me, console_client() as other:
+        login(me, "kabeer"); login(other, "ops")
+        made = me.post("/admin/api/try", headers=CHANGE, data={"preset": "white_background"},
+                       files={"image": ("s.png", png(), "image/png")})
         assert made.status_code == 202
         job = made.json()["id"]
         for _ in range(100):
-            mine = client.get("/admin/api/try", headers=signed_in()).json()["jobs"]
+            mine = me.get("/admin/api/try").json()["jobs"]
             if mine[0]["status"] == "succeeded":
                 break
             time.sleep(0.05)
-        assert mine[0]["result"] == f"/admin/api/try/{job}/image"
-        assert client.get(mine[0]["result"], headers=signed_in()).headers["content-type"] == "image/png"
-        # Another person on the list and an app key cannot see it.
-        assert client.post("/admin/api/people", headers=signed_in(changing=True),
-                           data={"email": "other@example.com", "role": "viewer"}).status_code == 201
-        assert client.get("/admin/api/try", headers=signed_in("other@example.com")).json()["jobs"] == []
-        assert client.get(mine[0]["result"], headers=signed_in("other@example.com")).status_code == 404
-        assert client.get("/v1/jobs/" + job, headers=A).status_code == 404
-        # Console jobs are listed as "console" and kept out of the app totals.
-        assert client.get("/admin/api/jobs", headers=signed_in()).json()["jobs"][0]["client"] == "console"
-        assert client.get("/admin/api/overview", headers=signed_in()).json()["stats"]["jobs"] == 0
-        assert client.delete("/admin/api/try/" + job, headers=signed_in()).status_code == 403
-        assert client.delete("/admin/api/try/" + job, headers=signed_in(changing=True)).status_code == 204
-        assert client.get("/admin/api/try", headers=signed_in()).json()["jobs"] == []
+        assert me.get(mine[0]["result"]).headers["content-type"] == "image/png"
+        assert other.get("/admin/api/try").json()["jobs"] == []
+        assert other.get(mine[0]["result"]).status_code == 404
+        assert me.get("/v1/jobs/" + job, headers=A).status_code == 404
+        assert me.get("/admin/api/jobs").json()["jobs"][0]["client"] == "console"
+        assert me.get("/admin/api/overview").json()["stats"]["jobs"] == 0
+        assert me.delete("/admin/api/try/" + job).status_code == 403
+        assert me.delete("/admin/api/try/" + job, headers=CHANGE).status_code == 204
+
+
+def test_changelog_and_update_permissions(console, monkeypatch):
+    add_user("adm", "admin")
+    monkeypatch.setattr(service.system, "check", lambda: {"updatable": False, "waiting": [], "reason": "Up to date."})
+    with console_client() as owner, console_client() as adm:
+        login(owner, "kabeer"); login(adm, "adm")
+        assert "entries" in adm.get("/admin/api/changelog").json()
+        assert adm.get("/admin/api/system").status_code == 403
+        assert adm.post("/admin/api/system/update", headers=CHANGE).status_code == 403
+        assert owner.get("/admin/api/system").json()["reason"] == "Up to date."
+
+        def fail():
+            raise service.system.UpdateError("already up to date")
+        monkeypatch.setattr(service.system, "update", fail)
+        r = owner.post("/admin/api/system/update", headers=CHANGE)
+        assert r.status_code == 409 and "up to date" in r.json()["detail"]
+        assert owner.get("/admin/api/changelog").json()["entries"][0]["status"] == "failed"
 
 
 def test_deleting_queued_job_marks_usage_cancelled(console, no_worker):
-    with TestClient(service.app) as client:
+    with console_client() as client:
+        login(client, "kabeer")
         job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).json()["id"]
         assert client.delete("/v1/jobs/" + job, headers=A).status_code == 204
-        assert client.get("/admin/api/jobs", headers=signed_in()).json()["jobs"][0]["status"] == "cancelled"
+        assert client.get("/admin/api/jobs").json()["jobs"][0]["status"] == "cancelled"
 
 
-def test_people_page_controls_who_gets_in(console):
-    with TestClient(service.app) as client:
-        stranger = signed_in("stranger@example.com")
-        page = client.get("/admin", headers=stranger)
-        assert page.status_code == 403
-        assert "stranger@example.com" in page.text and "not on the console" in page.text
-        assert client.get("/admin/api/overview", headers=stranger).status_code == 403
-        assert client.post("/admin/api/try", headers=signed_in("stranger@example.com", changing=True),
-                           data={"preset": "generate", "prompt": "x"}).status_code == 403
-
-        add = lambda email, role, who="owner@example.com": client.post(
-            "/admin/api/people", headers=signed_in(who, changing=True), data={"email": email, "role": role})
-        assert client.post("/admin/api/people", headers=signed_in(), data={"email": "v@example.com"}).status_code == 403
-        assert add("not-an-email", "viewer").status_code == 400
-        assert add("v@example.com", "superuser").status_code == 400
-        assert add("owner@example.com", "viewer").status_code == 400
-        assert add("V@Example.com", "viewer").status_code == 201
-        assert add("a@example.com", "admin").status_code == 201
-
-        # A viewer may look and try images, but not change clients or people.
-        viewer = signed_in("v@example.com")
-        assert client.get("/admin", headers=viewer).status_code == 200
-        assert client.get("/admin/api/overview", headers=viewer).json()["role"] == "viewer"
-        assert client.post("/admin/api/try", headers=signed_in("v@example.com", changing=True),
-                           data={"preset": "generate", "prompt": "x"}).status_code == 202
-        assert client.post("/admin/api/clients", headers=signed_in("v@example.com", changing=True),
-                           data={"name": "nope"}).status_code == 403
-        # An admin may manage API clients, but only owners manage people.
-        assert client.post("/admin/api/clients", headers=signed_in("a@example.com", changing=True),
-                           data={"name": "by.admin"}).status_code == 201
-        assert client.get("/admin/api/people", headers=signed_in("a@example.com")).status_code == 403
-        assert add("x@example.com", "viewer", who="a@example.com").status_code == 403
-
-        people = client.get("/admin/api/people", headers=signed_in()).json()
-        assert people["owners"] == ["owner@example.com"]
-        assert [(x["email"], x["role"]) for x in people["people"]] == [("v@example.com", "viewer"), ("a@example.com", "admin")]
-        assert people["people"][0]["last_seen_at"] is not None
-
-        # Changing a role and removing someone take effect on their next request.
-        assert add("v@example.com", "admin").status_code == 201
-        assert client.get("/admin/api/overview", headers=viewer).json()["role"] == "admin"
-        assert client.delete("/admin/api/people/v@example.com", headers=signed_in()).status_code == 403
-        assert client.delete("/admin/api/people/v@example.com", headers=signed_in(changing=True)).status_code == 204
-        assert client.get("/admin/api/overview", headers=viewer).status_code == 403
-        assert client.delete("/admin/api/people/v@example.com", headers=signed_in(changing=True)).status_code == 404
-        actions = [a["action"] for a in client.get("/admin/api/overview", headers=signed_in()).json()["audit"]]
-        assert actions[:3] == ["person.removed", "person.role_changed", "client.created"]
-
-
-def test_console_without_owners_lets_nobody_in(env, monkeypatch):
-    monkeypatch.setenv("GET_IMAGE_ACCESS_TEAM", TEAM)
-    monkeypatch.setenv("GET_IMAGE_ACCESS_AUD", AUD)
-    monkeypatch.delenv("GET_IMAGE_CONSOLE_OWNERS", raising=False)
-    monkeypatch.setattr(service, "access_jwks", lambda team: FakeJwks())
-    with TestClient(service.app) as client:
-        assert client.get("/admin", headers=signed_in()).status_code == 403
-        assert client.get("/admin/api/overview", headers=signed_in()).status_code == 403
-        # The app API keeps working.
-        assert client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).status_code == 202
+def test_add_user_command(env, monkeypatch, capsys):
+    answers = iter(["correct horse battery", "correct horse battery"])
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(answers))
+    service.add_user_command(["Kabeer"])
+    assert "Created kabeer (owner)" in capsys.readouterr().out
+    with service.db() as c:
+        row = c.execute("SELECT role, password_hash FROM admin_users WHERE username='kabeer'").fetchone()
+    assert row["role"] == "owner" and service.check_password("correct horse battery", row["password_hash"])

@@ -56,6 +56,10 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 for _ in $(seq 1 20); do
   if curl -fsS "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q flux2-klein-4b; then
     echo "GET.IMAGE is running on 127.0.0.1:$PORT. Logs: $LOG_DIR/api.log"
+    DATA="$(sed -n 's/^GET_IMAGE_DATA=//p' "$ENV_DIR/env" | tr -d "'\"")"
+    if ! sqlite3 "${DATA:-$HOME/.get-image}/jobs.sqlite" "SELECT 1 FROM admin_users LIMIT 1" 2>/dev/null | grep -q 1; then
+      echo "No console users yet. Create yours (an owner) with: ./deploy/add-console-user.sh YOUR_NAME"
+    fi
     exit 0
   fi
   sleep 1

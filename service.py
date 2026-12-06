@@ -13,21 +13,36 @@ from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 import hashlib
-import html
+import hmac
 import re
 
 import jwt
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+import system
 
 ROOT = Path(os.environ.get("GET_IMAGE_DATA", str(Path.home() / ".get-image"))).expanduser().resolve()
 MAX_BYTES = 10 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 20_000_000
 PRESETS = {
-    "professional_portrait": "Create a natural professional profile portrait of the same person, centered head and shoulders, neutral expression, plain white background, even studio lighting, neat dark clothing. Retain recognizable facial features, skin tone, hair and beard. This is an AI profile portrait, not an official identity document.",
+    "professional_portrait": (
+        "Professional head-and-shoulders portrait photo of exactly this same person. Keep their identity unchanged: "
+        "same face shape, eyes, eyebrows, nose, lips, skin tone, skin texture and age. Keep the hair exactly as it is: "
+        "same length, texture, colour and grey strands, not restyled or tidied. Keep any beard or moustache exactly as "
+        "it is: same length, fullness, shape and grey hairs, not trimmed, shortened or groomed. Change only this: face the "
+        "camera straight on, eyes open looking into the lens, neutral relaxed expression, plain pure white background, "
+        "soft even studio lighting, plain black collared shirt. Sharp natural photo, no beauty retouching. "
+        "This is an AI profile portrait, not an official identity document."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
+# Model settings; change them in ~/.config/get-image/env on the Mac mini. 8-bit keeps more of the
+# person's detail than 4-bit; the 4B model fits in memory either way on a 24 GB Mac mini.
+QUANTIZE = os.environ.get("GET_IMAGE_QUANTIZE", "8")
+STEPS = os.environ.get("GET_IMAGE_STEPS", "4")
+PORTRAIT_SIZE = (896, 1152)  # 7:9, like a 35x45 mm photo
+SQUARE_SIZE = (1024, 1024)
 STOP = threading.Event()
 KEYS = {}
 MAX_ACTIVE_JOBS = 10
@@ -35,9 +50,28 @@ CURRENT = None  # the running model process, so shutdown can stop it
 ACCESS = {}  # Cloudflare Access team domain and audience tag for the web page
 CONSOLE_PREFIX = "console:"  # owner prefix for jobs started from the console's Try it tab
 CONSOLE_HTML = Path(__file__).with_name("admin.html")
-OWNERS = set()  # console owners, from GET_IMAGE_CONSOLE_OWNERS; they manage who else can sign in
-ROLES = ("admin", "viewer")
-EMAIL = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}")
+USERNAME = re.compile(r"[a-z0-9][a-z0-9._-]{2,59}")
+SESSION_COOKIE = "getimage_session"
+FAILED_LOGINS = {}  # address -> times of recent wrong passwords
+
+# Who may do what in the console, in the same shape as get.sms. Checks run on
+# the server; the page only hides what a role cannot use.
+PERMISSIONS = {
+    "overview.view": "See the dashboard and API clients",
+    "clients.manage": "Create and revoke API clients",
+    "try.use": "Make images in Try it",
+    "jobs.view": "See the status of jobs",
+    "audit.view": "Check the audit trail",
+    "users.manage": "Create console users and set their roles",
+    "system.update": "Update get.image from the console",
+}
+ROLES = {
+    "owner": {"perms": set(PERMISSIONS), "label": "Owner: everything, including console users and updates"},
+    "admin": {"perms": set(PERMISSIONS) - {"users.manage", "system.update"},
+              "label": "Admin: everything except console users and updates"},
+    "operator": {"perms": {"overview.view", "try.use", "jobs.view"}, "label": "Operator: Try it and jobs; no API keys"},
+    "auditor": {"perms": {"overview.view", "jobs.view", "audit.view"}, "label": "Auditor: read only"},
+}
 CLIENT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{1,59}")
 
 @contextmanager
@@ -68,10 +102,24 @@ def initialize():
     ACCESS.clear()
     if team:
         ACCESS.update(team=team, aud=aud)
-    OWNERS.clear()
-    OWNERS.update(e.strip().lower() for e in os.environ.get("GET_IMAGE_CONSOLE_OWNERS", "").split(",") if e.strip())
+    setup_storage()
+    try:
+        system.note_startup()
+    except Exception:  # noqa: BLE001 - the change log must never stop the service
+        pass
+    with db() as c:
+        interrupted = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='running'")]
+        c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
+        c.execute("UPDATE usage SET status='failed', finished=? WHERE status='running'", (time.time(),))
+    # Jobs cut off by a crash or restart must not leave user uploads on disk.
+    for job_id in interrupted:
+        shutil.rmtree(path_for(job_id), ignore_errors=True)
+
+def setup_storage():
+    """Create the data folder and tables. Safe while the service runs (used by the add-user command)."""
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     ROOT.chmod(0o700)
+    system.LOG_DIR = ROOT
     with db() as c:
         c.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL)")
         # API clients made in the console; only a hash of each key is kept.
@@ -79,14 +127,12 @@ def initialize():
         # One line per job, kept after the job and its image are deleted. No prompt or image.
         c.execute("CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, finished REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, action TEXT NOT NULL, target TEXT, by TEXT, origin TEXT)")
-        # People allowed into the console besides the owners. Cloudflare Access only proves they own the email.
-        c.execute("CREATE TABLE IF NOT EXISTS console_users (email TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, created REAL NOT NULL, last_seen REAL)")
-        interrupted = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='running'")]
-        c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
-        c.execute("UPDATE usage SET status='failed', finished=? WHERE status='running'", (time.time(),))
-    # Jobs cut off by a crash or restart must not leave user uploads on disk.
-    for job_id in interrupted:
-        shutil.rmtree(path_for(job_id), ignore_errors=True)
+        c.execute("CREATE TABLE IF NOT EXISTS admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL, created REAL NOT NULL, last_login REAL)")
+    key_file = ROOT / "session.key"
+    if not key_file.exists():
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(secrets.token_bytes(32))
 
 def key_hash(key):
     return hashlib.sha256(key.encode()).hexdigest()
@@ -111,49 +157,70 @@ def access_jwks(team):
         _JWKS[team] = jwt.PyJWKClient(f"https://{team}/cdn-cgi/access/certs", lifespan=3600)
     return _JWKS[team]
 
-def access_email(cf_access_jwt_assertion: str = Header(default="")):
-    """The signed-in person's email, from the login token Cloudflare Access adds.
+def access_gate(cf_access_jwt_assertion: str = Header(default="")):
+    """When Cloudflare Access is configured, check its login token on every console request.
 
-    The token is verified here as well as at Cloudflare, so the console stays
-    closed even if a request reaches the service without passing Access.
+    This is checked here as well as at Cloudflare, so the console stays closed even if a
+    request reaches the service without passing Access. The console's own sign-in follows.
     """
     if not ACCESS:
-        raise HTTPException(404, "Not Found")
+        return None
     try:
         key = access_jwks(ACCESS["team"]).get_signing_key_from_jwt(cf_access_jwt_assertion).key
         claims = jwt.decode(cf_access_jwt_assertion, key, algorithms=["RS256"], audience=ACCESS["aud"],
                             issuer=f"https://{ACCESS['team']}", options={"require": ["exp", "aud", "iss"]})
     except jwt.PyJWTError:
         raise HTTPException(403, "Sign in through Cloudflare Access")
-    email = claims.get("email")
-    if not isinstance(email, str) or "@" not in email:
-        raise HTTPException(403, "Sign in through Cloudflare Access")
-    return email.lower()
+    return claims.get("email")
 
-def role_of(email):
-    if email in OWNERS:
-        return "owner"
-    with db() as c:
-        row = c.execute("SELECT role FROM console_users WHERE email=?", (email,)).fetchone()
-        if row:
-            c.execute("UPDATE console_users SET last_seen=? WHERE email=?", (time.time(), email))
-    return row["role"] if row else None
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return f"scrypt${salt.hex()}${dk.hex()}"
 
-def console_user(email: str = Depends(access_email)):
-    """Only owners and people on the console's People list get in."""
-    if not role_of(email):
-        raise HTTPException(403, "This email is not on the console's list of people")
-    return email
+def check_password(password, stored):
+    try:
+        _, salt, want = stored.split("$")
+        got = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1, dklen=32)
+    except ValueError:
+        return False
+    return hmac.compare_digest(got.hex(), want)
 
-def console_admin(email: str = Depends(console_user)):
-    if role_of(email) not in ("owner", "admin"):
-        raise HTTPException(403, "Viewers may look and try images, not change settings")
-    return email
+def session_key():
+    return (ROOT / "session.key").read_bytes()
 
-def console_owner(email: str = Depends(console_user)):
-    if role_of(email) != "owner":
-        raise HTTPException(403, "Only an owner manages who can sign in")
-    return email
+def make_session(username, remember):
+    exp = int(time.time()) + (30 * 86400 if remember else 12 * 3600)
+    body = f"{username}|{exp}"
+    sig = hmac.new(session_key(), body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}|{sig}", (30 * 86400 if remember else None)
+
+def read_session(value):
+    try:
+        username, exp, sig = (value or "").split("|")
+        good = hmac.new(session_key(), f"{username}|{exp}".encode(), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig, good) and int(exp) > time.time():
+            return username
+    except (ValueError, OSError):
+        pass
+    return None
+
+def signed_in(request: Request):
+    """The console user from the session cookie. Deleting a user or changing a role applies at once."""
+    username = read_session(request.cookies.get(SESSION_COOKIE))
+    if username:
+        with db() as c:
+            row = c.execute("SELECT username, role FROM admin_users WHERE username=?", (username,)).fetchone()
+        if row and row["role"] in ROLES:
+            return {"username": row["username"], "role": row["role"]}
+    raise HTTPException(401, "Signed out")
+
+def need(perm):
+    def check(user: dict = Depends(signed_in)):
+        if perm not in ROLES[user["role"]]["perms"]:
+            raise HTTPException(403, "Your role cannot do this: " + PERMISSIONS[perm].lower())
+        return user
+    return check
 
 def same_origin(x_requested_with: str = Header(default="")):
     """Changes from the console must carry a header other sites cannot send without CORS."""
@@ -194,9 +261,10 @@ def run_job(row):
     directory = path_for(row["id"])
     editing = row["preset"] != "generate"
     exe = "mflux-generate-flux2-edit" if editing else "mflux-generate-flux2"
-    cmd = [exe, "--model", "flux2-klein-4b", "--quantize", "4", "--steps", "4",
+    width, height = PORTRAIT_SIZE if row["preset"] == "professional_portrait" else SQUARE_SIZE
+    cmd = [exe, "--model", "flux2-klein-4b", "--quantize", QUANTIZE, "--steps", STEPS,
            "--seed", str(secrets.randbelow(2**31)), "--prompt=" + row["prompt"],
-           "--width", "768", "--height", "992" if row["preset"] == "professional_portrait" else "768",
+           "--width", str(width), "--height", str(height),
            "--low-ram", "--no-exif", "--output", str(directory / "raw.png")]
     if editing:
         cmd.extend(["--image-paths", str(directory / "input.png")])
@@ -204,7 +272,7 @@ def run_job(row):
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
         if row["preset"] == "professional_portrait":
-            out = ImageOps.fit(out, (700, 900), method=Image.Resampling.LANCZOS)
+            out = ImageOps.fit(out, PORTRAIT_SIZE, method=Image.Resampling.LANCZOS)
         out.save(directory / "output.png", format="PNG")
     # Discard the raw model output and original upload after processing.
     (directory / "raw.png").unlink(missing_ok=True)
@@ -364,7 +432,8 @@ def delete(job_id: str, application: str = Depends(owner)):
     delete_job(job_id, application)
 
 
-# Console at /admin: people signed in through Cloudflare Access (protected path image.getcdn.link/admin).
+# Console at /admin, laid out like the get.sms and get.ocr consoles. Cloudflare Access (when
+# configured) guards the path; console users then sign in with a username and password.
 
 CONSOLE_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -374,6 +443,8 @@ CONSOLE_HEADERS = {
     "Cache-Control": "private, no-store",
     "Referrer-Policy": "no-referrer",
 }
+admin = APIRouter(prefix="/admin", include_in_schema=False, dependencies=[Depends(access_gate)])
+changes = [Depends(same_origin)]
 
 def audit(action, target, who, request):
     origin = request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "")
@@ -383,27 +454,66 @@ def audit(action, target, who, request):
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else None
 
-NO_ACCESS_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>GET IMAGE console</title>
-<style>:root{--bg:#f6f7f9;--card:#fff;--ink:#16202c;--muted:#5b6777;--line:#dfe3e9;--accent:#6d3fd1}
-@media (prefers-color-scheme:dark){:root{--bg:#12161c;--card:#1a2029;--ink:#e8ecf1;--muted:#9aa6b5;--line:#2c3541;--accent:#b19cf7}}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-main{max-width:520px;margin:12vh auto;padding:0 16px}.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:20px}
-h1{font-size:17px;margin:0 0 10px}p{margin:0 0 10px;color:var(--muted)}a{color:var(--accent)}</style></head>
-<body><main><div class="card"><h1>No access to GET IMAGE</h1>
-<p>You are signed in as <b id="who"></b>, but this email is not on the console's list of people.</p>
-<p>Ask an owner to add you on the People page, then reload this page.</p>
-<p><a href="/cdn-cgi/access/logout">Sign out and use another email</a></p></div></main></body></html>"""
+def caller(request):
+    return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
 
-@app.get("/admin", response_class=HTMLResponse, include_in_schema=False)
-def console_page(email: str = Depends(access_email)):
-    if not role_of(email):
-        page = NO_ACCESS_HTML.replace('<b id="who"></b>', "<b>" + html.escape(email) + "</b>")
-        return HTMLResponse(page, status_code=403, headers=CONSOLE_HEADERS)
+def try_owner(user):
+    return CONSOLE_PREFIX + user["username"]
+
+@admin.get("", response_class=HTMLResponse)
+def console_page():
     return HTMLResponse(CONSOLE_HTML.read_text(), headers=CONSOLE_HEADERS)
 
-@app.get("/admin/api/overview", include_in_schema=False)
-def console_overview(user: str = Depends(console_user)):
+# --- sign-in ---
+
+@admin.post("/session/login", dependencies=changes)
+def console_login(request: Request, username: str = Form(...), password: str = Form(...), remember: bool = Form(False)):
+    address, now = caller(request), time.time()
+    recent = [t for t in FAILED_LOGINS.get(address, []) if now - t < 300]
+    FAILED_LOGINS[address] = recent
+    if len(recent) >= 10:
+        raise HTTPException(429, "Too many wrong passwords from this address; wait five minutes")
+    username = username.strip().lower()
+    with db() as c:
+        row = c.execute("SELECT * FROM admin_users WHERE username=?", (username,)).fetchone()
+    if not row or not check_password(password, row["password_hash"]):
+        recent.append(now)
+        raise HTTPException(401, "Wrong username or password")
+    with db() as c:
+        c.execute("UPDATE admin_users SET last_login=? WHERE username=?", (now, username))
+    audit("user.signed_in", username, username, request)
+    value, max_age = make_session(username, remember)
+    resp = JSONResponse({"username": username, "role": row["role"]})
+    resp.set_cookie(SESSION_COOKIE, value, max_age=max_age, path="/admin", httponly=True, secure=True, samesite="strict")
+    return resp
+
+@admin.post("/session/logout", dependencies=changes)
+def console_logout():
+    resp = JSONResponse({"signed_out": True})
+    resp.delete_cookie(SESSION_COOKIE, path="/admin")
+    return resp
+
+@admin.get("/session/me")
+def console_me(user: dict = Depends(signed_in)):
+    return {**user, "perms": sorted(ROLES[user["role"]]["perms"])}
+
+@admin.post("/api/account/password", dependencies=changes)
+def console_change_password(request: Request, current: str = Form(...), new: str = Form(...),
+                            user: dict = Depends(signed_in)):
+    if not 10 <= len(new) <= 200:
+        raise HTTPException(400, "The new password needs 10 to 200 characters")
+    with db() as c:
+        row = c.execute("SELECT password_hash FROM admin_users WHERE username=?", (user["username"],)).fetchone()
+        if not check_password(current, row["password_hash"]):
+            raise HTTPException(400, "The current password is wrong")
+        c.execute("UPDATE admin_users SET password_hash=? WHERE username=?", (hash_password(new), user["username"]))
+    audit("user.password_changed", user["username"], user["username"], request)
+    return {"changed": True}
+
+# --- dashboard, API clients and jobs ---
+
+@admin.get("/api/overview")
+def console_overview(user: dict = Depends(need("overview.view"))):
     day_ago = time.time() - 86400
     with db() as c:
         totals = c.execute("""SELECT COUNT(*) total, SUM(created>=?) today, SUM(status='succeeded') ok,
@@ -413,7 +523,6 @@ def console_overview(user: str = Depends(console_user)):
         per = {r["owner"]: r for r in c.execute(
             "SELECT owner, COUNT(*) n, SUM(status='failed') failed, MAX(created) last FROM usage GROUP BY owner")}
         rows = c.execute("SELECT * FROM clients ORDER BY created DESC").fetchall()
-        log = c.execute("SELECT * FROM audit ORDER BY at DESC LIMIT 30").fetchall()
 
     def usage_of(name):
         u = per.get(name)
@@ -423,16 +532,14 @@ def console_overview(user: str = Depends(console_user)):
                 **usage_of(n)} for n in KEYS]
     clients += [{"id": r["id"], "name": r["name"], "key_prefix": r["key_prefix"], "active": bool(r["active"]),
                  "created_at": iso(r["created"]), "from_config": False, **usage_of(r["name"])} for r in rows]
-    return {"user": user, "role": role_of(user), "model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")),
+    return {"model_cli_available": bool(shutil.which("mflux-generate-flux2-edit")),
             "stats": {"jobs": totals["total"], "today": totals["today"] or 0, "succeeded": totals["ok"] or 0,
                       "failed": totals["failed"] or 0, "active": totals["active"] or 0,
                       "avg_seconds": round(totals["avg_s"]) if totals["avg_s"] else None},
-            "clients": clients,
-            "audit": [{"at": iso(r["at"]), "action": r["action"], "target": r["target"], "by": r["by"],
-                       "origin": r["origin"]} for r in log]}
+            "clients": clients}
 
-@app.post("/admin/api/clients", status_code=201, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_create_client(request: Request, name: str = Form(...), user: str = Depends(console_admin)):
+@admin.post("/api/clients", status_code=201, dependencies=changes)
+def console_create_client(request: Request, name: str = Form(...), user: dict = Depends(need("clients.manage"))):
     name = name.strip().lower()
     if not CLIENT_NAME.fullmatch(name) or name.startswith(CONSOLE_PREFIX) or name in KEYS:
         raise HTTPException(400, "Use 2-60 lowercase letters, digits, dots, dashes or underscores, not already in use")
@@ -443,21 +550,21 @@ def console_create_client(request: Request, name: str = Form(...), user: str = D
             c.execute("INSERT INTO clients VALUES (?,?,?,?,1,?)", (cid, name, key_hash(key), key[:9], time.time()))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "A client with that name already exists")
-    audit("client.created", f"{cid} {name}", user, request)
+    audit("client.created", f"{cid} {name}", user["username"], request)
     # The key is shown this once; only its hash is kept.
     return {"id": cid, "name": name, "api_key": key}
 
-@app.delete("/admin/api/clients/{cid}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_revoke_client(cid: str, request: Request, user: str = Depends(console_admin)):
+@admin.delete("/api/clients/{cid}", status_code=204, dependencies=changes)
+def console_revoke_client(cid: str, request: Request, user: dict = Depends(need("clients.manage"))):
     with db() as c:
         row = c.execute("SELECT name FROM clients WHERE id=? AND active=1", (cid,)).fetchone()
         if not row:
             raise HTTPException(404, "Client not found")
         c.execute("UPDATE clients SET active=0 WHERE id=?", (cid,))
-    audit("client.revoked", f"{cid} {row['name']}", user, request)
+    audit("client.revoked", f"{cid} {row['name']}", user["username"], request)
 
-@app.get("/admin/api/jobs", include_in_schema=False)
-def console_jobs(user: str = Depends(console_user)):
+@admin.get("/api/jobs")
+def console_jobs(user: dict = Depends(need("jobs.view"))):
     """Status only. Prompts and images stay readable only with the client's key."""
     with db() as c:
         rows = c.execute("SELECT * FROM usage ORDER BY created DESC LIMIT 100").fetchall()
@@ -465,62 +572,158 @@ def console_jobs(user: str = Depends(console_user)):
                       "preset": r["preset"], "status": r["status"], "created_at": iso(r["created"]),
                       "seconds": round(r["finished"] - r["created"]) if r["finished"] else None} for r in rows]}
 
-def try_owner(user):
-    return CONSOLE_PREFIX + user
+@admin.get("/api/audit")
+def console_audit(user: dict = Depends(need("audit.view"))):
+    with db() as c:
+        rows = c.execute("SELECT * FROM audit ORDER BY at DESC LIMIT 200").fetchall()
+    return {"events": [{"at": iso(r["at"]), "action": r["action"], "target": r["target"], "by": r["by"],
+                        "origin": r["origin"]} for r in rows]}
 
-@app.get("/admin/api/try", include_in_schema=False)
-def console_try_list(user: str = Depends(console_user)):
+# --- Try it: each console user's own images ---
+
+@admin.get("/api/try")
+def console_try_list(user: dict = Depends(need("try.use"))):
     with db() as c:
         rows = c.execute("SELECT * FROM jobs WHERE owner=? ORDER BY created DESC LIMIT 30", (try_owner(user),)).fetchall()
     return {"jobs": [{**public_job(r), "created_at": iso(r["created"]),
                       "result": f"/admin/api/try/{r['id']}/image" if r["status"] == "succeeded" else None}
                      for r in rows]}
 
-@app.post("/admin/api/try", status_code=202, include_in_schema=False, dependencies=[Depends(same_origin)])
+@admin.post("/api/try", status_code=202, dependencies=changes)
 def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""),
-                image: UploadFile | None = File(None), user: str = Depends(console_user)):
+                image: UploadFile | None = File(None), user: dict = Depends(need("try.use"))):
     return create_job(try_owner(user), preset, prompt, image)
 
-@app.get("/admin/api/try/{job_id}/image", include_in_schema=False)
-def console_try_image(job_id: str, user: str = Depends(console_user)):
+@admin.get("/api/try/{job_id}/image")
+def console_try_image(job_id: str, user: dict = Depends(need("try.use"))):
     return result_file(job_id, try_owner(user))
 
-@app.delete("/admin/api/try/{job_id}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_try_delete(job_id: str, user: str = Depends(console_user)):
+@admin.delete("/api/try/{job_id}", status_code=204, dependencies=changes)
+def console_try_delete(job_id: str, user: dict = Depends(need("try.use"))):
     delete_job(job_id, try_owner(user))
 
-@app.get("/admin/api/people", include_in_schema=False)
-def console_people(user: str = Depends(console_owner)):
-    with db() as c:
-        rows = c.execute("SELECT * FROM console_users ORDER BY created").fetchall()
-    return {"owners": sorted(OWNERS),
-            "people": [{"email": r["email"], "role": r["role"], "added_by": r["added_by"],
-                        "added_at": iso(r["created"]), "last_seen_at": iso(r["last_seen"])} for r in rows]}
+# --- console users ---
 
-@app.post("/admin/api/people", status_code=201, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_add_person(request: Request, email: str = Form(...), role: str = Form("viewer"),
-                       user: str = Depends(console_owner)):
-    """Add someone, or change the role of someone already on the list."""
-    email = email.strip().lower()
-    if not EMAIL.fullmatch(email):
-        raise HTTPException(400, "Enter a full email address")
+@admin.get("/api/users")
+def console_users(user: dict = Depends(need("users.manage"))):
+    with db() as c:
+        rows = c.execute("SELECT username, role, created, last_login FROM admin_users ORDER BY created").fetchall()
+    return {"users": [{"username": r["username"], "role": r["role"], "created_at": iso(r["created"]),
+                       "last_login_at": iso(r["last_login"])} for r in rows],
+            "roles": {k: v["label"] for k, v in ROLES.items()}, "permissions": PERMISSIONS}
+
+def owners_left(c, without):
+    return c.execute("SELECT COUNT(*) FROM admin_users WHERE role='owner' AND username<>?", (without,)).fetchone()[0]
+
+@admin.post("/api/users", status_code=201, dependencies=changes)
+def console_create_user(request: Request, username: str = Form(...), password: str = Form(...),
+                        role: str = Form("operator"), user: dict = Depends(need("users.manage"))):
+    username = username.strip().lower()
+    if not USERNAME.fullmatch(username):
+        raise HTTPException(400, "Username: 3-60 lowercase letters, digits, dots, dashes or underscores")
+    if not 10 <= len(password) <= 200:
+        raise HTTPException(400, "The password needs 10 to 200 characters")
     if role not in ROLES:
-        raise HTTPException(400, "Role must be admin or viewer")
-    if email in OWNERS:
-        raise HTTPException(400, "That email is an owner already (set on the Mac mini)")
-    with db() as c:
-        before = c.execute("SELECT role FROM console_users WHERE email=?", (email,)).fetchone()
-        if before:
-            c.execute("UPDATE console_users SET role=? WHERE email=?", (role, email))
-        else:
-            c.execute("INSERT INTO console_users VALUES (?,?,?,?,NULL)", (email, role, user, time.time()))
-    audit("person.role_changed" if before else "person.added", f"{email} as {role}", user, request)
-    return {"email": email, "role": role}
+        raise HTTPException(400, "Role must be one of " + ", ".join(ROLES))
+    try:
+        with db() as c:
+            c.execute("INSERT INTO admin_users VALUES (?,?,?,?,NULL)", (username, hash_password(password), role, time.time()))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "That username is taken")
+    audit("user.created", f"{username} as {role}", user["username"], request)
+    return {"username": username, "role": role}
 
-@app.delete("/admin/api/people/{email}", status_code=204, include_in_schema=False, dependencies=[Depends(same_origin)])
-def console_remove_person(email: str, request: Request, user: str = Depends(console_owner)):
-    email = email.strip().lower()
+@admin.patch("/api/users/{username}", dependencies=changes)
+def console_change_user(username: str, request: Request, role: str | None = Form(None), password: str | None = Form(None),
+                        user: dict = Depends(need("users.manage"))):
     with db() as c:
-        if not c.execute("DELETE FROM console_users WHERE email=?", (email,)).rowcount:
-            raise HTTPException(404, "Not on the list")
-    audit("person.removed", email, user, request)
+        row = c.execute("SELECT role FROM admin_users WHERE username=?", (username,)).fetchone()
+        if not row:
+            raise HTTPException(404, "No such user")
+        if role is not None:
+            if role not in ROLES:
+                raise HTTPException(400, "Role must be one of " + ", ".join(ROLES))
+            if row["role"] == "owner" and role != "owner" and not owners_left(c, username):
+                raise HTTPException(400, "Keep at least one owner")
+            c.execute("UPDATE admin_users SET role=? WHERE username=?", (role, username))
+        if password is not None:
+            if not 10 <= len(password) <= 200:
+                raise HTTPException(400, "The password needs 10 to 200 characters")
+            c.execute("UPDATE admin_users SET password_hash=? WHERE username=?", (hash_password(password), username))
+    what = ", ".join(x for x in (f"role {role}" if role else "", "password reset" if password else "") if x)
+    audit("user.changed", f"{username}: {what or 'nothing'}", user["username"], request)
+    return {"username": username, "role": role or row["role"]}
+
+@admin.delete("/api/users/{username}", status_code=204, dependencies=changes)
+def console_delete_user(username: str, request: Request, user: dict = Depends(need("users.manage"))):
+    if username == user["username"]:
+        raise HTTPException(400, "You cannot delete yourself")
+    with db() as c:
+        row = c.execute("SELECT role FROM admin_users WHERE username=?", (username,)).fetchone()
+        if not row:
+            raise HTTPException(404, "No such user")
+        if row["role"] == "owner" and not owners_left(c, username):
+            raise HTTPException(400, "Keep at least one owner")
+        c.execute("DELETE FROM admin_users WHERE username=?", (username,))
+    audit("user.deleted", username, user["username"], request)
+
+# --- changelog and update ---
+
+@admin.get("/api/changelog")
+def console_changelog(user: dict = Depends(signed_in)):
+    return {"current": system.version(), "entries": system.changelog()}
+
+@admin.get("/api/system")
+def console_system(user: dict = Depends(need("system.update"))):
+    try:
+        return system.check()
+    except system.UpdateError as exc:
+        raise HTTPException(502, str(exc))
+
+@admin.post("/api/system/update", dependencies=changes)
+def console_update(request: Request, user: dict = Depends(need("system.update"))):
+    with db() as c:
+        if c.execute("SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]:
+            raise HTTPException(409, "An image is being made right now; try again when it has finished")
+    try:
+        result = system.update()
+    except system.UpdateError as exc:
+        system.record({"status": "failed", "how": "console", "by": user["username"], "error": str(exc)[:800]})
+        audit("system.update_failed", str(exc)[:150], user["username"], request)
+        raise HTTPException(409, str(exc))
+    system.record({"status": "updated", "how": "console", "by": user["username"], "from": result["from"],
+                   "to": result["to"], "changes": result["applied"]})
+    audit("system.updated", f"{result['from']} -> {result['to']}", user["username"], request)
+    system.restart_soon()
+    return result
+
+app.include_router(admin)
+
+
+def add_user_command(argv):
+    """python service.py add-user NAME [ROLE]: create or reset a console user from the Mac's terminal."""
+    import getpass
+    if len(argv) not in (1, 2):
+        raise SystemExit("usage: python service.py add-user USERNAME [owner|admin|operator|auditor]")
+    username, role = argv[0].strip().lower(), (argv[1] if len(argv) == 2 else "owner")
+    if not USERNAME.fullmatch(username) or role not in ROLES:
+        raise SystemExit("Username: 3-60 lowercase letters, digits, dots, dashes or underscores; role: " + ", ".join(ROLES))
+    password = getpass.getpass("Password (10+ characters): ")
+    if not 10 <= len(password) <= 200 or password != getpass.getpass("Again: "):
+        raise SystemExit("Passwords differ or are not 10 to 200 characters; nothing changed.")
+    setup_storage()
+    with db() as c:
+        existed = c.execute("SELECT 1 FROM admin_users WHERE username=?", (username,)).fetchone()
+        c.execute("INSERT INTO admin_users VALUES (?,?,?,?,NULL) ON CONFLICT(username) DO UPDATE SET "
+                  "password_hash=excluded.password_hash, role=excluded.role", (username, hash_password(password), role, time.time()))
+        c.execute("INSERT INTO audit VALUES (?,?,?,?,?)", (time.time(), "user.reset" if existed else "user.created",
+                                                         f"{username} as {role}", "terminal", "Mac mini"))
+    print(("Updated " if existed else "Created ") + f"{username} ({role}). Sign in at /admin.")
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] == ["add-user"]:
+        add_user_command(sys.argv[2:])
+    else:
+        raise SystemExit("usage: python service.py add-user USERNAME [ROLE]")

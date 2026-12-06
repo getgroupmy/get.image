@@ -45,17 +45,24 @@ Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloud
 
 ## Console
 
-`https://image.getcdn.link/admin` is the admin console, laid out like the get.ocr, get.ekyc and get.sms consoles: API clients (create and revoke app keys, usage per client, activity log), Try it (make an image from the browser), Jobs (status of recent jobs, never prompts or images) and Integrate (example calls).
+`https://image.getcdn.link/admin` is the admin console, laid out like the get.sms console: Overview, Apps (create and revoke API keys, usage, example calls), Try it (make an image from the browser), Jobs (status only, never prompts or images), Users, Audit, Changelog (update get.image from the page) and Account (change your password).
 
-Sign-in is Cloudflare Access with a one-time code sent by email (application "get.image console"). Access only proves the person owns the email; the console's People tab decides who gets in, with roles viewer (look, Try it), admin (also API clients) and owner (also People). Owners are set on the Mac mini. The service verifies the Access login token itself, so the console stays closed even if a request reaches the Mac without passing Access. Turn it on by adding these lines to `~/.config/get-image/env` and re-running `./deploy/setup-mac.sh`:
+Two layers of sign-in, as on get.sms: Cloudflare Access (application "get.image console", policy "GET.route admins") guards the path, and the service also verifies the Access login token itself; then console users sign in with a username and password. Roles: owner (everything, including users and updates), admin (everything except users and updates), operator (Try it and jobs), auditor (read only). Passwords are stored as scrypt hashes; sessions are signed cookies (12 hours, or 30 days with "Keep me signed in").
+
+Create the first owner, or reset anyone's password, on the Mac mini:
+
+```sh
+./deploy/add-console-user.sh kabeer
+```
+
+Access is turned on by these lines in `~/.config/get-image/env` (without them the console relies on its own sign-in only):
 
 ```sh
 GET_IMAGE_ACCESS_TEAM=noisy-union-cf27.cloudflareaccess.com
 GET_IMAGE_ACCESS_AUD=<the application's AUD tag from Zero Trust, Access, Applications>
-GET_IMAGE_CONSOLE_OWNERS=you@example.com
 ```
 
-Without the first two `/admin` answers 404; without an owner nobody gets in. Keys made in the console are stored only as SHA-256 hashes and work alongside the keys in `GET_IMAGE_APP_KEYS`. Images made in Try it belong to the signed-in person and are not visible to apps or other people.
+Model settings, also in the env file: `GET_IMAGE_QUANTIZE` (default 8; 4 is faster but loses more of the person's detail) and `GET_IMAGE_STEPS` (default 4).
 
 ## API
 
