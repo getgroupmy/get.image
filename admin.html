@@ -377,6 +377,19 @@ $("tGo").onclick = async () => {
   catch (e) { showErr($("tErr"), e); }
   finally { $("tGo").disabled = false; }
 };
+// Start a new edit from one of your results, e.g. to fix a small detail of the best version.
+async function editResult(j) {
+  const r = await fetch(j.result);
+  if (!r.ok) throw new Error("Could not load that result.");
+  const file = new File([await r.blob()], `result-${j.id.slice(0, 8)}.png`, { type: "image/png" });
+  const dt = new DataTransfer(); dt.items.add(file);
+  $("tFile").files = dt.files; $("tFile").dispatchEvent(new Event("change"));
+  $("tPreset").value = "custom_edit"; presetChanged();
+  $("tVersions").value = "4";
+  $("tPrompt").value = "Fill the lighter patch in the beard below the lower lip with dark beard hair like the rest of the beard. Keep everything else exactly the same.";
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  $("tPrompt").focus(); $("tPrompt").select();
+}
 async function loadResults() {
   const r = await api("/try");
   $("results").replaceChildren(...r.jobs.map(j => h("div", { class: "result" },
@@ -386,6 +399,7 @@ async function loadResults() {
     h("p", { class: "mute" }, when(j.created_at)),
     h("p", { class: "bar" },
       j.result ? h("a", { class: "btn", href: j.result, download: `get-image-${j.id.slice(0, 8)}.png` }, "Download") : "",
+      j.result ? h("button", { class: "btn", onclick: () => editResult(j).catch(e => showErr($("tErr"), e)) }, "Edit this") : "",
       j.status !== "running" ? h("button", { class: "btn danger", onclick: async () => {
         if (await ask("Delete this result?", "The image is deleted from the Mac mini.", "Delete", true))
           api("/try/" + j.id, { method: "DELETE" }).then(loadResults).catch(e => notice("Not deleted", h("p", {}, e.message)));
