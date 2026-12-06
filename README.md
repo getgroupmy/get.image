@@ -14,6 +14,12 @@ Start with FLUX.2 Klein 4B (Apache-2.0) using MFLUX, natively on macOS. Begin wi
 - [MFLUX](https://github.com/mflux-community/mflux)
 - [Editing instructions](https://github.com/mflux-community/mflux/blob/main/src/mflux/models/flux2/README.md)
 
+## Mac mini M6 deployment
+
+GET.IMAGE uses native macOS inference, default loopback port **8520**. A cross-repository audit found no existing assignment for 8520; this does not verify live listeners. Before installation run `lsof -nP -iTCP:8520 -sTCP:LISTEN`. Never stop an unrelated service. Configure the existing Mac Cloudflare tunnel with `image.getcdn.link` → `http://127.0.0.1:8520` and protect `/admin*` with Cloudflare Access. Keep the API on loopback; do not forward a router port.
+
+The M6 is the only planned inference host. One worker initially; process restart is not machine failover. Keep active SQLite on local SSD. Back up encrypted data to Synology, not a live SQLite file over SMB. Benchmark against the M6's existing services and CI.
+
 ## MVP setup
 
 Use Python 3.11+ on Apple Silicon. Install the API dependencies and native MFLUX CLI:
@@ -26,7 +32,7 @@ uv tool install mflux
 export PATH="$HOME/.local/bin:$PATH"
 export GET_IMAGE_APP_KEYS='{"get.ride":"REPLACE_WITH_A_LONG_RANDOM_SECRET"}'
 export GET_IMAGE_DATA="$HOME/.get-image"
-uvicorn service:app --host 127.0.0.1 --port 8090 --workers 1
+uvicorn service:app --host 127.0.0.1 --port 8520 --workers 1
 ```
 
 Generate an independent random secret of at least 32 characters per app. The example placeholder must not be used in deployment. The first model invocation may download weights; prewarm and pin a tested version before going live. Run only one server process per local data directory. GPU inference runs natively, not inside a Docker Desktop Linux VM.
@@ -36,7 +42,7 @@ Generate an independent random secret of at least 32 characters per app. The exa
 All job endpoints require `Authorization: Bearer <app-key>`. Only trusted application backends hold app keys; never embed them in Flutter/mobile clients. Each job is private to its owning app.
 
 ```sh
-curl -X POST http://127.0.0.1:8090/v1/jobs \
+curl -X POST http://127.0.0.1:8520/v1/jobs \
   -H "Authorization: Bearer $GET_RIDE_IMAGE_KEY" \
   -F 'preset=professional_portrait' \
   -F 'image=@portrait.jpg'
