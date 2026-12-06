@@ -400,7 +400,7 @@ def test_try_it_is_private_per_user(console):
         made = me.post("/admin/api/try", headers=CHANGE, data={"preset": "white_background"},
                        files={"image": ("s.png", png(), "image/png")})
         assert made.status_code == 202
-        job = made.json()["id"]
+        job = made.json()["jobs"][0]["id"]
         for _ in range(100):
             mine = me.get("/admin/api/try").json()["jobs"]
             if mine[0]["status"] == "succeeded":
@@ -450,3 +450,31 @@ def test_add_user_command(env, monkeypatch, capsys):
     with service.db() as c:
         row = c.execute("SELECT role, password_hash FROM admin_users WHERE username='kabeer'").fetchone()
     assert row["role"] == "owner" and service.check_password("correct horse battery", row["password_hash"])
+
+
+def test_try_it_makes_several_versions(console):
+    with console_client() as client:
+        login(client, "kabeer")
+        assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x", "versions": "5"}).status_code == 400
+        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "white_background", "versions": "4"},
+                        files={"image": ("s.png", png(), "image/png")})
+        assert r.status_code == 202 and len(r.json()["jobs"]) == 4
+        for _ in range(200):
+            jobs = client.get("/admin/api/try").json()["jobs"]
+            if all(j["status"] == "succeeded" for j in jobs):
+                break
+            time.sleep(0.05)
+        assert len(jobs) == 4 and all(j["status"] == "succeeded" for j in jobs)
+        _, calls = console
+        seeds = {c[c.index("--seed") + 1] for c in calls}
+        assert len(seeds) == 4
+
+
+def test_versions_stop_when_queue_is_full(console, no_worker):
+    with console_client() as client:
+        login(client, "kabeer")
+        for _ in range(8):
+            client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x"})
+        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x", "versions": "4"})
+        assert r.status_code == 202 and len(r.json()["jobs"]) == 2
+        assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x"}).status_code == 429

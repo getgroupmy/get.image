@@ -11,6 +11,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import hashlib
 import hmac
@@ -589,9 +590,24 @@ def console_try_list(user: dict = Depends(need("try.use"))):
                      for r in rows]}
 
 @admin.post("/api/try", status_code=202, dependencies=changes)
-def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""),
+def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""), versions: int = Form(1),
                 image: UploadFile | None = File(None), user: dict = Depends(need("try.use"))):
-    return create_job(try_owner(user), preset, prompt, image)
+    """Start 1-4 versions of the same request. Each gets its own random seed, so they differ."""
+    if not 1 <= versions <= 4:
+        raise HTTPException(400, "Make 1 to 4 versions")
+    raw = image.file.read(MAX_BYTES + 1) if image is not None else None
+    if image is not None:
+        image.file.close()
+    started = []
+    for _ in range(versions):
+        copy = SimpleNamespace(file=io.BytesIO(raw)) if raw is not None else None
+        try:
+            started.append(create_job(try_owner(user), preset, prompt, copy))
+        except HTTPException:
+            if not started:
+                raise
+            break  # the queue filled up part-way: keep the versions already started
+    return {"jobs": started}
 
 @admin.get("/api/try/{job_id}/image")
 def console_try_image(job_id: str, user: dict = Depends(need("try.use"))):

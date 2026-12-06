@@ -145,7 +145,11 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
           <option value="generate">Make a new image from a description</option>
         </select></div>
         <div id="tFileBox"><label for="tFile">Photo (JPEG, PNG or WEBP, up to 10 MB)</label><input id="tFile" type="file" accept="image/jpeg,image/png,image/webp"></div>
+        <div><label for="tVersions">Versions</label><select id="tVersions">
+          <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4" selected>4 (pick the closest)</option>
+        </select></div>
       </div>
+      <p class="mute" style="margin:8px 0 0">Each version starts from a different random seed, so faces vary. They are made one after another, about a minute each.</p>
       <img id="tPreview" class="preview hide" alt="Selected photo">
       <div id="tPromptBox" class="hide"><label for="tPrompt" id="tPromptLabel">What to change</label><textarea id="tPrompt" maxlength="1500"></textarea></div>
       <div class="bar" style="margin-top:12px"><button class="btn primary" id="tGo">Start</button></div>
@@ -358,7 +362,7 @@ $("tFile").onchange = () => {
 };
 $("tGo").onclick = async () => {
   showErr($("tErr"));
-  const preset = $("tPreset").value, body = { preset };
+  const preset = $("tPreset").value, body = { preset, versions: $("tVersions").value };
   if (preset !== "generate") {
     const f = $("tFile").files[0]; if (!f) return showErr($("tErr"), new Error("Choose a photo first."));
     if (f.size > 10 * 1024 * 1024) return showErr($("tErr"), new Error("That photo is larger than 10 MB."));
