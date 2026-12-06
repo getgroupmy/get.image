@@ -52,6 +52,7 @@ CONSOLE_PREFIX = "console:"  # owner prefix for jobs started from the console's 
 CONSOLE_HTML = Path(__file__).with_name("admin.html")
 USERNAME = re.compile(r"[a-z0-9][a-z0-9._-]{2,59}")
 SESSION_COOKIE = "getimage_session"
+MIN_PASSWORD = 6  # short passwords are safe enough behind Cloudflare Access and the wrong-password lockout
 FAILED_LOGINS = {}  # address -> times of recent wrong passwords
 
 # Who may do what in the console, in the same shape as get.sms. Checks run on
@@ -500,8 +501,8 @@ def console_me(user: dict = Depends(signed_in)):
 @admin.post("/api/account/password", dependencies=changes)
 def console_change_password(request: Request, current: str = Form(...), new: str = Form(...),
                             user: dict = Depends(signed_in)):
-    if not 10 <= len(new) <= 200:
-        raise HTTPException(400, "The new password needs 10 to 200 characters")
+    if not MIN_PASSWORD <= len(new) <= 200:
+        raise HTTPException(400, "The new password needs 6 to 200 characters")
     with db() as c:
         row = c.execute("SELECT password_hash FROM admin_users WHERE username=?", (user["username"],)).fetchone()
         if not check_password(current, row["password_hash"]):
@@ -621,8 +622,8 @@ def console_create_user(request: Request, username: str = Form(...), password: s
     username = username.strip().lower()
     if not USERNAME.fullmatch(username):
         raise HTTPException(400, "Username: 3-60 lowercase letters, digits, dots, dashes or underscores")
-    if not 10 <= len(password) <= 200:
-        raise HTTPException(400, "The password needs 10 to 200 characters")
+    if not MIN_PASSWORD <= len(password) <= 200:
+        raise HTTPException(400, "The password needs 6 to 200 characters")
     if role not in ROLES:
         raise HTTPException(400, "Role must be one of " + ", ".join(ROLES))
     try:
@@ -647,8 +648,8 @@ def console_change_user(username: str, request: Request, role: str | None = Form
                 raise HTTPException(400, "Keep at least one owner")
             c.execute("UPDATE admin_users SET role=? WHERE username=?", (role, username))
         if password is not None:
-            if not 10 <= len(password) <= 200:
-                raise HTTPException(400, "The password needs 10 to 200 characters")
+            if not MIN_PASSWORD <= len(password) <= 200:
+                raise HTTPException(400, "The password needs 6 to 200 characters")
             c.execute("UPDATE admin_users SET password_hash=? WHERE username=?", (hash_password(password), username))
     what = ", ".join(x for x in (f"role {role}" if role else "", "password reset" if password else "") if x)
     audit("user.changed", f"{username}: {what or 'nothing'}", user["username"], request)
@@ -708,9 +709,9 @@ def add_user_command(argv):
     username, role = argv[0].strip().lower(), (argv[1] if len(argv) == 2 else "owner")
     if not USERNAME.fullmatch(username) or role not in ROLES:
         raise SystemExit("Username: 3-60 lowercase letters, digits, dots, dashes or underscores; role: " + ", ".join(ROLES))
-    password = getpass.getpass("Password (10+ characters): ")
-    if not 10 <= len(password) <= 200 or password != getpass.getpass("Again: "):
-        raise SystemExit("Passwords differ or are not 10 to 200 characters; nothing changed.")
+    password = getpass.getpass("Password (6+ characters): ")
+    if not MIN_PASSWORD <= len(password) <= 200 or password != getpass.getpass("Again: "):
+        raise SystemExit("Passwords differ or are not 6 to 200 characters; nothing changed.")
     setup_storage()
     with db() as c:
         existed = c.execute("SELECT 1 FROM admin_users WHERE username=?", (username,)).fetchone()

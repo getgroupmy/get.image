@@ -325,13 +325,14 @@ def test_users_roles_and_permissions(console):
         login(owner, "kabeer")
         mk = lambda **d: owner.post("/admin/api/users", headers=CHANGE, data=d)
         assert mk(username="x", password="correct horse battery", role="operator").status_code == 400
-        assert mk(username="ops", password="short", role="operator").status_code == 400
+        assert mk(username="ops", password="five5", role="operator").status_code == 400
+        assert mk(username="six", password="six666", role="auditor").status_code == 201
         assert mk(username="ops", password="correct horse battery", role="king").status_code == 400
         assert mk(username="ops", password="correct horse battery", role="operator").status_code == 201
         assert mk(username="ops", password="correct horse battery", role="operator").status_code == 409
         assert mk(username="audit", password="correct horse battery", role="auditor").status_code == 201
         users = owner.get("/admin/api/users").json()
-        assert [u["username"] for u in users["users"]] == ["kabeer", "ops", "audit"]
+        assert [u["username"] for u in users["users"]] == ["kabeer", "six", "ops", "audit"]
         assert set(users["roles"]) == {"owner", "admin", "operator", "auditor"}
         assert "password_hash" not in str(users)
 

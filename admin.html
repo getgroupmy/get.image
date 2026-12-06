@@ -163,7 +163,7 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
       <h2>New console user</h2>
       <div class="grid">
         <div><label for="uName">Username</label><input id="uName" maxlength="60" autocomplete="off"></div>
-        <div><label for="uPass">Password (10+ characters)</label><input id="uPass" type="password" autocomplete="new-password"></div>
+        <div><label for="uPass">Password (6+ characters)</label><input id="uPass" type="password" autocomplete="new-password"></div>
         <div><label for="uRole">Role</label><select id="uRole"></select></div>
       </div>
       <div class="bar" style="margin-top:12px"><button class="btn primary" id="uGo">Create user</button></div>
@@ -196,7 +196,7 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
     <div class="card" style="max-width:480px">
       <h2>Change your password</h2>
       <label for="pwCur">Current password</label><input id="pwCur" type="password" autocomplete="current-password">
-      <label for="pwNew">New password (10+ characters)</label><input id="pwNew" type="password" autocomplete="new-password">
+      <label for="pwNew">New password (6+ characters)</label><input id="pwNew" type="password" autocomplete="new-password">
       <div class="bar" style="margin-top:12px"><button class="btn primary" id="pwGo">Change</button></div>
       <div id="pwOut" class="err"></div>
     </div>
@@ -419,9 +419,9 @@ async function loadUsers() {
   tbl($("roles"), ["Role", "What it can do"], Object.entries(u.roles).map(([k, v]) => h("tr", {}, h("td", {}, k), h("td", {}, v))));
 }
 function resetPassword(username) {
-  const input = h("input", { type: "password", autocomplete: "new-password", minlength: 10 });
+  const input = h("input", { type: "password", autocomplete: "new-password", minlength: 6 });
   const f = $("dlgForm"), err = h("div", { class: "err" });
-  f.replaceChildren(h("h2", {}, `New password for ${username}`), h("label", {}, "Password (10+ characters)"), input, err,
+  f.replaceChildren(h("h2", {}, `New password for ${username}`), h("label", {}, "Password (6+ characters)"), input, err,
     h("div", { class: "bar", style: "margin-top:12px" },
       h("button", { class: "btn primary", type: "button", onclick: async () => {
         try { await api(`/users/${encodeURIComponent(username)}`, { method: "PATCH", body: form({ password: input.value }) }); $("dlg").close(); }
