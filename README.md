@@ -26,7 +26,7 @@ uv tool install mflux
 export PATH="$HOME/.local/bin:$PATH"
 export GET_IMAGE_APP_KEYS='{"get.ride":"REPLACE_WITH_A_LONG_RANDOM_SECRET"}'
 export GET_IMAGE_DATA="$HOME/.get-image"
-uvicorn service:app --host 127.0.0.1 --port 8090 --workers 1
+uvicorn service:app --host 127.0.0.1 --port 8700 --workers 1
 ```
 
 Generate an independent random secret of at least 32 characters per app. The example placeholder must not be used in deployment. The first model invocation may download weights; prewarm and pin a tested version before going live. Run only one server process per local data directory. GPU inference runs natively, not inside a Docker Desktop Linux VM.
@@ -39,16 +39,16 @@ On the Mac mini, from a clone of this repo (needs Homebrew Python 3.11+ and `bre
 ./deploy/setup-mac.sh
 ```
 
-This installs dependencies and MFLUX, writes a new `get.ride` app key to `~/.config/get-image/env` (mode 600, never committed) and installs the launchd agent `link.getcdn.image`, which keeps the API on `127.0.0.1:8090` across reboots and crashes. Logs go to `~/Library/Logs/get-image/api.log`. Re-run the script after pulling updates; restart with `launchctl kickstart -k gui/$(id -u)/link.getcdn.image`.
+This installs dependencies and MFLUX, writes a new `get.ride` app key to `~/.config/get-image/env` (mode 600, never committed) and installs the launchd agent `link.getcdn.image`, which keeps the API on `127.0.0.1:8700` (set `GET_IMAGE_PORT` in the env file to change it) across reboots and crashes. Logs go to `~/Library/Logs/get-image/api.log`. Re-run the script after pulling updates; restart with `launchctl kickstart -k gui/$(id -u)/link.getcdn.image`.
 
-Public HTTPS is `https://image.getcdn.link`, served by the existing `mac-mini-m4` Cloudflare Tunnel, which forwards to `http://localhost:8090`. No port is opened on the Mac. The API stays bound to localhost; only callers holding an app key can use the job endpoints.
+Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloudflare Tunnel on Mac-Mini-7, which forwards to `http://localhost:8700`. No port is opened on the Mac. The API stays bound to localhost; only callers holding an app key can use the job endpoints.
 
 ## API
 
 All job endpoints require `Authorization: Bearer <app-key>`. Only trusted application backends hold app keys; never embed them in Flutter/mobile clients. Each job is private to its owning app.
 
 ```sh
-curl -X POST http://127.0.0.1:8090/v1/jobs \
+curl -X POST http://127.0.0.1:8700/v1/jobs \
   -H "Authorization: Bearer $GET_RIDE_IMAGE_KEY" \
   -F 'preset=professional_portrait' \
   -F 'image=@portrait.jpg'

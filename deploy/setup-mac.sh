@@ -1,13 +1,14 @@
 #!/bin/bash
 # One-time setup of GET.IMAGE on an Apple Silicon Mac, run from the repo root.
 # Installs dependencies, creates app keys and installs a launchd agent that
-# keeps the API running on 127.0.0.1:8090. Safe to re-run.
+# keeps the API running on 127.0.0.1:$GET_IMAGE_PORT (default 8700). Safe to re-run.
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 LABEL="link.getcdn.image"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 ENV_DIR="$HOME/.config/get-image"
 LOG_DIR="$HOME/Library/Logs/get-image"
+PORT="${GET_IMAGE_PORT:-8700}"
 
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "Needs an Apple Silicon Mac." >&2; exit 1; }
 command -v uv >/dev/null || { echo "Install uv first: brew install uv" >&2; exit 1; }
@@ -27,6 +28,8 @@ if [ ! -f "$ENV_DIR/env" ]; then
   echo "Created $ENV_DIR/env with a new get.ride key. Copy it to the GET.RIDE backend's secrets:"
   echo "  grep APP_KEYS $ENV_DIR/env"
 fi
+grep -q '^GET_IMAGE_PORT=' "$ENV_DIR/env" || echo "GET_IMAGE_PORT=$PORT" >> "$ENV_DIR/env"
+PORT="$(sed -n 's/^GET_IMAGE_PORT=//p' "$ENV_DIR/env" | tr -d "'\"")"
 
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,6 +45,21 @@ cat > "$PLIST" <<PL
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+sleep 1
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "Port $PORT is already used by another program:" >&2
+  lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >&2
+  echo "Set GET_IMAGE_PORT in $ENV_DIR/env to a free port and re-run." >&2
+  exit 1
+fi
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
-sleep 3
-curl -fsS http://127.0.0.1:8090/health && echo && echo "GET.IMAGE is running. Logs: $LOG_DIR/api.log"
+for _ in $(seq 1 20); do
+  if curl -fsS "http://127.0.0.1:$PORT/health" 2>/dev/null | grep -q flux2-klein-4b; then
+    echo "GET.IMAGE is running on 127.0.0.1:$PORT. Logs: $LOG_DIR/api.log"
+    exit 0
+  fi
+  sleep 1
+done
+echo "GET.IMAGE did not start; last log lines:" >&2
+tail -20 "$LOG_DIR/api.log" >&2
+exit 1

@@ -7,4 +7,4 @@ ENV_FILE="${GET_IMAGE_ENV_FILE:-$HOME/.config/get-image/env}"
 set -a; source "$ENV_FILE"; set +a
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 cd "$REPO"
-exec "$REPO/.venv/bin/uvicorn" service:app --host 127.0.0.1 --port "${GET_IMAGE_PORT:-8090}" --workers 1
+exec "$REPO/.venv/bin/uvicorn" service:app --host 127.0.0.1 --port "${GET_IMAGE_PORT:-8700}" --workers 1
