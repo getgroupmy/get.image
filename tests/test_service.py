@@ -478,3 +478,26 @@ def test_versions_stop_when_queue_is_full(console, no_worker):
         r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x", "versions": "4"})
         assert r.status_code == 202 and len(r.json()["jobs"]) == 2
         assert client.post("/admin/api/try", headers=CHANGE, data={"preset": "generate", "prompt": "x"}).status_code == 429
+
+
+def test_try_it_reference_image(console):
+    with console_client() as client:
+        login(client, "kabeer")
+        ref = {"image": ("a.png", png(), "image/png"), "reference": ("b.png", png(color="white"), "image/png")}
+        bad = client.post("/admin/api/try", headers=CHANGE, data={"preset": "white_background"}, files=ref)
+        assert bad.status_code == 400
+        r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "custom_edit", "prompt": "use the beard from image 2"},
+                        files={"image": ("a.png", png(), "image/png"), "reference": ("b.png", png(color="white"), "image/png")})
+        assert r.status_code == 202
+        for _ in range(200):
+            jobs = client.get("/admin/api/try").json()["jobs"]
+            if jobs[0]["status"] == "succeeded":
+                break
+            time.sleep(0.05)
+        assert jobs[0]["status"] == "succeeded"
+        _, calls = console
+        cmd = calls[-1]
+        paths = cmd[cmd.index("--image-paths") + 1:]
+        assert [p.rsplit("/", 1)[-1] for p in paths] == ["input.png", "ref.png"]
+        job_dir = service.path_for(jobs[0]["id"])
+        assert not (job_dir / "ref.png").exists() and not (job_dir / "input.png").exists()

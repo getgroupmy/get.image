@@ -268,6 +268,8 @@ def run_job(row):
            "--low-ram", "--no-exif", "--output", str(directory / "raw.png")]
     if editing:
         cmd.extend(["--image-paths", str(directory / "input.png")])
+        if (directory / "ref.png").exists():
+            cmd.append(str(directory / "ref.png"))
     run_model(cmd, directory)
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
@@ -277,6 +279,7 @@ def run_job(row):
     # Discard the raw model output and original upload after processing.
     (directory / "raw.png").unlink(missing_ok=True)
     (directory / "input.png").unlink(missing_ok=True)
+    (directory / "ref.png").unlink(missing_ok=True)
 
 def worker():
     while not STOP.is_set():
@@ -342,7 +345,24 @@ def flatten(im):
         return background
     return im.convert("RGB")
 
-def create_job(application, preset, prompt, image):
+def save_upload(upload, target):
+    raw = upload.file.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise HTTPException(413, "Image exceeds 10 MB")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.format not in {"JPEG", "PNG", "WEBP"} or getattr(im, "n_frames", 1) != 1:
+                raise ValueError("Unsupported image")
+            if im.width * im.height > Image.MAX_IMAGE_PIXELS:
+                raise ValueError("Image too large")
+            clean = flatten(ImageOps.exif_transpose(im))
+            clean.thumbnail((1536, 1536))
+            clean.save(target, format="PNG")
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        raise HTTPException(400, "Invalid or unsupported image")
+
+def create_job(application, preset, prompt, image, reference=None):
+    """reference: an optional second image the instructions can refer to (custom edits only)."""
     if preset not in (*PRESETS, "custom_edit", "generate"):
         raise HTTPException(400, "Unknown preset")
     if len(prompt) > 1500:
@@ -353,6 +373,8 @@ def create_job(application, preset, prompt, image):
         raise HTTPException(400, "Prompt required")
     if (preset == "generate") != (image is None):
         raise HTTPException(400, "An input image is required only for editing")
+    if reference is not None and preset != "custom_edit":
+        raise HTTPException(400, "A reference image works only with your own instructions")
     # Cheap early check so a full queue does not cost decoding work; the
     # authoritative check is repeated in the insert transaction below.
     if active_jobs(application) >= MAX_ACTIVE_JOBS:
@@ -362,20 +384,9 @@ def create_job(application, preset, prompt, image):
     directory.mkdir(mode=0o700)
     try:
         if image is not None:
-            raw = image.file.read(MAX_BYTES + 1)
-            if len(raw) > MAX_BYTES:
-                raise HTTPException(413, "Image exceeds 10 MB")
-            try:
-                with Image.open(io.BytesIO(raw)) as im:
-                    if im.format not in {"JPEG", "PNG", "WEBP"} or getattr(im, "n_frames", 1) != 1:
-                        raise ValueError("Unsupported image")
-                    if im.width * im.height > Image.MAX_IMAGE_PIXELS:
-                        raise ValueError("Image too large")
-                    clean = flatten(ImageOps.exif_transpose(im))
-                    clean.thumbnail((1536, 1536))
-                    clean.save(directory / "input.png", format="PNG")
-            except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
-                raise HTTPException(400, "Invalid or unsupported image")
+            save_upload(image, directory / "input.png")
+        if reference is not None:
+            save_upload(reference, directory / "ref.png")
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
             if active_jobs(application, c) >= MAX_ACTIVE_JOBS:
@@ -388,8 +399,9 @@ def create_job(application, preset, prompt, image):
         shutil.rmtree(directory, ignore_errors=True)
         raise
     finally:
-        if image is not None:
-            image.file.close()
+        for upload in (image, reference):
+            if upload is not None:
+                upload.file.close()
     return {"id": job_id, "status": "queued", "ai_generated": True, "official_id_eligible": False}
 
 def result_file(job_id, application):
@@ -591,18 +603,25 @@ def console_try_list(user: dict = Depends(need("try.use"))):
 
 @admin.post("/api/try", status_code=202, dependencies=changes)
 def console_try(preset: str = Form("custom_edit"), prompt: str = Form(""), versions: int = Form(1),
-                image: UploadFile | None = File(None), user: dict = Depends(need("try.use"))):
-    """Start 1-4 versions of the same request. Each gets its own random seed, so they differ."""
+                image: UploadFile | None = File(None), reference: UploadFile | None = File(None),
+                user: dict = Depends(need("try.use"))):
+    """Start 1-4 versions of the same request. Each gets its own random seed, so they differ.
+    reference is an optional second image, e.g. "use the beard from image 2"."""
     if not 1 <= versions <= 4:
         raise HTTPException(400, "Make 1 to 4 versions")
-    raw = image.file.read(MAX_BYTES + 1) if image is not None else None
-    if image is not None:
-        image.file.close()
+    def read(upload):
+        if upload is None:
+            return None
+        try:
+            return upload.file.read(MAX_BYTES + 1)
+        finally:
+            upload.file.close()
+    raw, ref = read(image), read(reference)
+    copy = lambda data: SimpleNamespace(file=io.BytesIO(data)) if data is not None else None
     started = []
     for _ in range(versions):
-        copy = SimpleNamespace(file=io.BytesIO(raw)) if raw is not None else None
         try:
-            started.append(create_job(try_owner(user), preset, prompt, copy))
+            started.append(create_job(try_owner(user), preset, prompt, copy(raw), copy(ref)))
         except HTTPException:
             if not started:
                 raise

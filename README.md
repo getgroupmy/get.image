@@ -45,7 +45,7 @@ Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloud
 
 ## Console
 
-`https://image.getcdn.link/admin` is the admin console, laid out like the get.sms console: Overview, Apps (create and revoke API keys, usage, example calls), Try it (make an image from the browser), Jobs (status only, never prompts or images), Users, Audit, Changelog (update get.image from the page) and Account (change your password).
+`https://image.getcdn.link/admin` is the admin console, laid out like the get.sms console: Overview, Apps (create and revoke API keys, usage, example calls), Try it (make an image from the browser; custom edits can take a second image to copy from, e.g. "use the beard from image 2"), Jobs (status only, never prompts or images), Users, Audit, Changelog (update get.image from the page) and Account (change your password).
 
 Two layers of sign-in, as on get.sms: Cloudflare Access (application "get.image console", policy "GET.route admins") guards the path, and the service also verifies the Access login token itself; then console users sign in with a username and password. Roles: owner (everything, including users and updates), admin (everything except users and updates), operator (Try it and jobs), auditor (read only). Passwords are stored as scrypt hashes; sessions are signed cookies (12 hours, or 30 days with "Keep me signed in").
 

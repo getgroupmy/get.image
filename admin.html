@@ -64,6 +64,7 @@
   .result .ph { aspect-ratio:7/9; border-radius:8px; background:var(--card); border:1px dashed var(--line); display:flex; align-items:center; justify-content:center; margin-bottom:8px; color:var(--mute); font-size:13px; text-align:center; padding:8px; }
   .result p { margin:0 0 6px; }
   .preview { max-width:200px; max-height:200px; border:1px solid var(--line); border-radius:8px; margin-top:8px; }
+  .pair { display:flex; flex-wrap:wrap; gap:16px; } .pair figure { margin:0; } .pair figcaption { margin-top:4px; font-size:13px; display:flex; gap:8px; align-items:center; }
 </style>
 </head>
 <body>
@@ -150,7 +151,11 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
         </select></div>
       </div>
       <p class="mute" style="margin:8px 0 0">Each version starts from a different random seed, so faces vary. They are made one after another, about a minute each.</p>
-      <img id="tPreview" class="preview hide" alt="Selected photo">
+      <div class="pair">
+        <figure id="tFig1" class="hide"><img id="tPreview" class="preview" alt="Selected photo"><figcaption class="mute">Image 1: the photo to change</figcaption></figure>
+        <figure id="tFig2" class="hide"><img id="tRefPreview" class="preview" alt="Second image"><figcaption class="mute">Image 2: reference <button class="btn" id="tRefClear" type="button">Remove</button></figcaption></figure>
+      </div>
+      <div id="tRefBox" class="hide"><label for="tRef">Second image (optional): something to copy from, e.g. "use the beard from image 2"</label><input id="tRef" type="file" accept="image/jpeg,image/png,image/webp"></div>
       <div id="tPromptBox" class="hide"><label for="tPrompt" id="tPromptLabel">What to change</label><textarea id="tPrompt" maxlength="1500"></textarea></div>
       <div class="bar" style="margin-top:12px"><button class="btn primary" id="tGo">Start</button></div>
       <div id="tErr" class="err"></div>
@@ -349,17 +354,23 @@ document.querySelectorAll("[data-snippet]").forEach(p => { p.textContent = p.tex
 function presetChanged() {
   const p = $("tPreset").value;
   $("tFileBox").classList.toggle("hide", p === "generate");
-  $("tPreview").classList.toggle("hide", p === "generate" || !$("tPreview").src);
+  $("tFig1").classList.toggle("hide", p === "generate" || !$("tPreview").src);
+  $("tRefBox").classList.toggle("hide", p !== "custom_edit");
+  $("tFig2").classList.toggle("hide", p !== "custom_edit" || !$("tRefPreview").src);
   $("tPromptBox").classList.toggle("hide", !(p === "custom_edit" || p === "generate"));
   $("tPromptLabel").textContent = p === "generate" ? "Describe the image" : "What to change";
-  $("tPrompt").placeholder = p === "generate" ? "A red bicycle against a white wall" : "Make the background light grey";
+  $("tPrompt").placeholder = p === "generate" ? "A red bicycle against a white wall" : ($("tRef").files[0] ? "Keep image 1 exactly the same, but use the beard from image 2." : "Make the background light grey");
 }
 $("tPreset").onchange = presetChanged;
-$("tFile").onchange = () => {
-  const f = $("tFile").files[0], img = $("tPreview");
+function showPick(input, img) {
+  const f = input.files[0];
   if (img.src) URL.revokeObjectURL(img.src);
-  if (f) { img.src = URL.createObjectURL(f); img.classList.remove("hide"); } else { img.removeAttribute("src"); img.classList.add("hide"); }
-};
+  if (f) img.src = URL.createObjectURL(f); else img.removeAttribute("src");
+  presetChanged();
+}
+$("tFile").onchange = () => showPick($("tFile"), $("tPreview"));
+$("tRef").onchange = () => showPick($("tRef"), $("tRefPreview"));
+$("tRefClear").onclick = () => { $("tRef").value = ""; showPick($("tRef"), $("tRefPreview")); };
 $("tGo").onclick = async () => {
   showErr($("tErr"));
   const preset = $("tPreset").value, body = { preset, versions: $("tVersions").value };
@@ -367,6 +378,11 @@ $("tGo").onclick = async () => {
     const f = $("tFile").files[0]; if (!f) return showErr($("tErr"), new Error("Choose a photo first."));
     if (f.size > 10 * 1024 * 1024) return showErr($("tErr"), new Error("That photo is larger than 10 MB."));
     body.image = f;
+  }
+  if (preset === "custom_edit" && $("tRef").files[0]) {
+    const r = $("tRef").files[0];
+    if (r.size > 10 * 1024 * 1024) return showErr($("tErr"), new Error("The second image is larger than 10 MB."));
+    body.reference = r;
   }
   if (preset === "custom_edit" || preset === "generate") {
     const t = $("tPrompt").value.trim(); if (!t) return showErr($("tErr"), new Error("Write what you want first."));
@@ -377,18 +393,16 @@ $("tGo").onclick = async () => {
   catch (e) { showErr($("tErr"), e); }
   finally { $("tGo").disabled = false; }
 };
-// Start a new edit from one of your results, e.g. to fix a small detail of the best version.
-async function editResult(j) {
+// Reuse one of your results: as the photo to change ("Edit this") or as image 2 ("Use as image 2").
+async function useResult(j, input) {
   const r = await fetch(j.result);
   if (!r.ok) throw new Error("Could not load that result.");
   const file = new File([await r.blob()], `result-${j.id.slice(0, 8)}.png`, { type: "image/png" });
   const dt = new DataTransfer(); dt.items.add(file);
-  $("tFile").files = dt.files; $("tFile").dispatchEvent(new Event("change"));
-  $("tPreset").value = "custom_edit"; presetChanged();
-  $("tVersions").value = "4";
-  $("tPrompt").value = "Fill the lighter patch in the beard below the lower lip with dark beard hair like the rest of the beard. Keep everything else exactly the same.";
+  $(input).files = dt.files; $(input).dispatchEvent(new Event("change"));
+  if ($("tPreset").value !== "custom_edit") { $("tPreset").value = "custom_edit"; presetChanged(); }
   window.scrollTo({ top: 0, behavior: "smooth" });
-  $("tPrompt").focus(); $("tPrompt").select();
+  $("tPrompt").focus();
 }
 async function loadResults() {
   const r = await api("/try");
@@ -399,7 +413,8 @@ async function loadResults() {
     h("p", { class: "mute" }, when(j.created_at)),
     h("p", { class: "bar" },
       j.result ? h("a", { class: "btn", href: j.result, download: `get-image-${j.id.slice(0, 8)}.png` }, "Download") : "",
-      j.result ? h("button", { class: "btn", onclick: () => editResult(j).catch(e => showErr($("tErr"), e)) }, "Edit this") : "",
+      j.result ? h("button", { class: "btn", onclick: () => useResult(j, "tFile").catch(e => showErr($("tErr"), e)) }, "Edit this") : "",
+      j.result ? h("button", { class: "btn", onclick: () => useResult(j, "tRef").catch(e => showErr($("tErr"), e)) }, "Use as image 2") : "",
       j.status !== "running" ? h("button", { class: "btn danger", onclick: async () => {
         if (await ask("Delete this result?", "The image is deleted from the Mac mini.", "Delete", true))
           api("/try/" + j.id, { method: "DELETE" }).then(loadResults).catch(e => notice("Not deleted", h("p", {}, e.message)));
