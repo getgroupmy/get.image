@@ -166,7 +166,7 @@ def setup_storage():
         c.execute("CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, finished REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, action TEXT NOT NULL, target TEXT, by TEXT, origin TEXT)")
         add_columns(c, "jobs", {"seed": "INTEGER", "model": "TEXT", "face": "TEXT", "recipe": "TEXT",
-                                "starred": "INTEGER NOT NULL DEFAULT 0"})
+                                "starred": "INTEGER NOT NULL DEFAULT 0", "error": "TEXT"})
         # Faces trained from a console user's own photos. Photos and the trained add-on stay on this Mac.
         c.execute("CREATE TABLE IF NOT EXISTS faces (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, trained REAL, progress REAL NOT NULL DEFAULT 0, error TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL, created REAL NOT NULL, last_login REAL)")
@@ -295,10 +295,11 @@ def run_model(cmd, cwd, timeout=900, cancel=None, tick=None, log=None):
         deadline = time.monotonic() + timeout
         next_tick = time.monotonic() + 30
         while proc.poll() is None:
-            if STOP.is_set() or time.monotonic() > deadline or (cancel is not None and cancel.is_set()):
+            timed_out = time.monotonic() > deadline
+            if STOP.is_set() or timed_out or (cancel is not None and cancel.is_set()):
                 proc.kill()
                 proc.wait()
-                raise RuntimeError("Model run interrupted")
+                raise TimeoutError("Model run timed out") if timed_out else RuntimeError("Model run interrupted")
             if tick and time.monotonic() > next_tick:
                 tick()
                 next_tick = time.monotonic() + 30
@@ -342,7 +343,8 @@ def run_job(row):
         cmd.extend(["--image-paths", str(directory / "input.png")])
         if (directory / "ref.png").exists():
             cmd.append(str(directory / "ref.png"))
-    run_model(cmd, directory, timeout=1800 if model == "flux3-image-klein" else 900)
+    # The first run of a model downloads its weights (about 20 GB for FLUX 3), so allow an hour.
+    run_model(cmd, directory, timeout=3600, log=directory / "model.log")
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
         if row["preset"] in ("professional_portrait", "face_portrait"):
@@ -352,6 +354,32 @@ def run_job(row):
     (directory / "raw.png").unlink(missing_ok=True)
     (directory / "input.png").unlink(missing_ok=True)
     (directory / "ref.png").unlink(missing_ok=True)
+    (directory / "model.log").unlink(missing_ok=True)
+
+def explain_failure(row, error, log):
+    """A short, prompt-free reason for a failed job, shown in the console."""
+    model = row["model"] or DEFAULT_MODEL
+    if isinstance(error, FileNotFoundError):
+        return f'{MODELS[model]["label"].split(":")[0]} is not installed on this Mac. In Terminal: uv tool install --upgrade "mflux>=0.24"'
+    if isinstance(error, TimeoutError):
+        return "The model took longer than an hour. The first run downloads the model; try again once it has finished."
+    try:
+        text = log.read_text(errors="replace")[-20000:]
+    except OSError:
+        text = ""
+    if row["prompt"]:
+        text = text.replace(row["prompt"], "[prompt]")
+    low = text.lower()
+    if "gated" in low or "401 client error" in low or "access to model" in low or "403 client error" in low:
+        repo = "black-forest-labs/flux-3-image-klein" if model == "flux3-image-klein" else "the model's page"
+        return (f"The model download needs a Hugging Face account. Accept the licence at huggingface.co/{repo}, "
+                "then on the Mac mini run: uvx --from huggingface_hub hf auth login")
+    if "out of memory" in low or "outofmemory" in low or "memoryerror" in low or "insufficient memory" in low:
+        return "The Mac ran out of memory. Close other apps, or set a lower quantize in the env file."
+    if "no space left" in low:
+        return "The Mac's disk is full."
+    lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith(("Traceback", "File ", "^"))]
+    return ("The model stopped: " + lines[-1])[:300] if lines else "The model stopped without saying why."
 
 # --- face training --------------------------------------------------------------------
 
@@ -443,14 +471,16 @@ def worker():
             else:
                 STOP.wait(1)
             continue
-        status = "succeeded"
+        status, reason = "succeeded", None
         try:
             run_job(row)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - the job fails, the worker carries on
             status = "failed"
+            reason = explain_failure(row, e, path_for(row["id"]) / "model.log")
+            print(f"job {row['id']} failed: {reason}", flush=True)
             shutil.rmtree(path_for(row["id"]), ignore_errors=True)
         with db() as c:
-            c.execute("UPDATE jobs SET status=?, prompt='' WHERE id=?", (status, row["id"]))
+            c.execute("UPDATE jobs SET status=?, prompt='', error=? WHERE id=?", (status, reason, row["id"]))
             c.execute("UPDATE usage SET status=?, finished=? WHERE job_id=?", (status, time.time(), row["id"]))
 
 @asynccontextmanager
@@ -771,7 +801,7 @@ def console_try_list(user: dict = Depends(need("try.use"))):
     return {"jobs": [{**public_job(r), "created_at": iso(r["created"]),
                       "result": f"/admin/api/try/{r['id']}/image" if r["status"] == "succeeded" else None,
                       "model": r["model"] or DEFAULT_MODEL, "face": r["face"], "face_name": faces.get(r["face"]),
-                      "prompt": r["recipe"] or "", "starred": bool(r["starred"])}
+                      "prompt": r["recipe"] or "", "starred": bool(r["starred"]), "error": r["error"]}
                      for r in rows],
             "models": {k: v["label"] + ("" if shutil.which(v["edit"]) else " (not installed on this Mac)")
                        for k, v in MODELS.items()}, "default_model": DEFAULT_MODEL}

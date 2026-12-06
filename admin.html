@@ -488,7 +488,7 @@ async function loadResults() {
     ...FAVS.map(j => h("option", { value: j.id }, `${PRESETS[j.preset] || j.preset}${j.face_name ? " · " + j.face_name : ""}${j.prompt ? ": " + j.prompt.slice(0, 50) : ""}`)));
   $("results").replaceChildren(...r.jobs.map(j => h("div", { class: "result" },
     j.result ? h("img", { src: j.result, alt: (PRESETS[j.preset] || j.preset) + " result", loading: "lazy" })
-             : h("div", { class: "ph" }, j.status === "failed" ? "The model could not make this image." : "Working… this can take a few minutes."),
+             : h("div", { class: "ph" }, j.status === "failed" ? (j.error || "The model could not make this image.") : "Working… this can take a few minutes."),
     h("p", {}, j.result ? h("button", { class: "star" + (j.starred ? " on" : ""), title: j.starred ? "Unstar" : "Star: keep as a favourite",
         "aria-label": j.starred ? "Unstar" : "Star", onclick: () => star(j).catch(e => showErr($("tErr"), e)) }, j.starred ? "★" : "☆") : "",
       pill(j.status), " ", h("span", {}, PRESETS[j.preset] || j.preset)),

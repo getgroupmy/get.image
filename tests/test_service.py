@@ -2,6 +2,7 @@ import io
 import json
 import zipfile
 import sqlite3
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -588,3 +589,17 @@ def test_face_training_and_use(console, monkeypatch):
         assert r.status_code == 200 and len(r.json()["photos"]) == 11
         assert client.delete(f"/admin/api/faces/{fid}", headers=CHANGE).status_code == 204
         assert not service.face_dir(fid).exists()
+
+
+def test_failure_reason_is_shown(console, monkeypatch):
+    def gated(cmd, cwd, **kw):
+        Path(kw["log"]).write_text("huggingface_hub.errors.GatedRepoError: 401 Client Error. Access to model is restricted.\n")
+        raise subprocess.CalledProcessError(1, cmd)
+    monkeypatch.setattr(service, "run_model", gated)
+    with console_client() as client:
+        login(client, "kabeer")
+        client.post("/admin/api/try", headers=CHANGE, data={"preset": "professional_portrait", "model": "flux3-image-klein"},
+                    files={"image": ("a.png", png(), "image/png")})
+        job = wait_try(client)[0]
+        assert job["status"] == "failed" and "huggingface.co/black-forest-labs/flux-3-image-klein" in job["error"]
+        assert not service.path_for(job["id"]).exists()
