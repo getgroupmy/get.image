@@ -74,12 +74,50 @@ Model settings, also in the env file: `GET_IMAGE_QUANTIZE` (default 8; 4 is fast
 
 All job endpoints require `Authorization: Bearer <app-key>`. Only trusted application backends hold app keys; never embed them in Flutter/mobile clients. Each job is private to its owning app.
 
+Call it at the public address, from the app's backend (for example a Supabase Edge Function). The service itself listens only on `127.0.0.1` on the Mac mini; the Cloudflare Tunnel carries `https://image.getcdn.link` to it, so nothing else needs to reach the Mac.
+
 ```sh
-curl -X POST http://127.0.0.1:8700/v1/jobs \
+curl -X POST https://image.getcdn.link/v1/jobs \
   -H "Authorization: Bearer $GET_RIDE_IMAGE_KEY" \
   -F 'preset=professional_portrait' \
+  -F 'callback_url=https://<project>.supabase.co/functions/v1/image-done' \
   -F 'image=@portrait.jpg'
 ```
+
+### Callbacks
+
+Pass `callback_url` and get.image POSTs to it when the job finishes, instead of the app checking each job. The URL must be HTTPS on an allowed host: `GET_IMAGE_CALLBACK_HOSTS` in the env file, comma-separated, a leading dot allowing subdomains (default `.supabase.co`). get.image tries up to four times (at once, then after 10 s, 1 min and 5 min) until it gets a 2xx answer, does not follow redirects, and forgets the URL afterwards. A job cut off by a restart is reported as `failed`.
+
+The body is JSON:
+
+```json
+{"event": "job.finished", "id": "…", "preset": "professional_portrait", "status": "succeeded",
+ "ai_generated": true, "official_id_eligible": false, "result": "/v1/jobs/…/image", "finished_at": "2026-12-07T10:00:00Z"}
+```
+
+`status` is `succeeded` or `failed`. On success, download the image from `https://image.getcdn.link` + `result` with the app key. The callback carries no image and no prompt.
+
+Check every callback before trusting it. `X-GetImage-Signature` is `sha256=` + the hex HMAC-SHA256 of `<X-GetImage-Timestamp>.<raw body>`, keyed with the hex SHA-256 of your app key. Reject it if the signature does not match or the timestamp is more than 5 minutes old. In a Supabase Edge Function:
+
+```ts
+const enc = new TextEncoder();
+const hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+async function fromGetImage(req: Request, appKey: string): Promise<any | null> {
+  const body = await req.text();
+  const stamp = req.headers.get("x-getimage-timestamp") ?? "";
+  if (Math.abs(Date.now() / 1000 - Number(stamp)) > 300) return null;
+  const secret = hex(await crypto.subtle.digest("SHA-256", enc.encode(appKey)));
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const expected = "sha256=" + hex(await crypto.subtle.sign("HMAC", key, enc.encode(`${stamp}.${body}`)));
+  const got = req.headers.get("x-getimage-signature") ?? "";
+  if (got.length !== expected.length) return null;
+  let diff = 0;
+  for (let i = 0; i < got.length; i++) diff |= got.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0 ? JSON.parse(body) : null;
+}
+```
+
+Answer 2xx quickly; a job id can arrive twice if an answer was lost, so handle it idempotently. Polling `GET /v1/jobs/{id}` keeps working for apps that do not use callbacks.
 
 For custom edits use `preset=custom_edit` and `prompt=...` with an image. For text-to-image use `preset=generate` and `prompt=...` without an image. Other presets: `white_background`. Poll `GET /v1/jobs/{id}`; retrieve the result from `GET /v1/jobs/{id}/image` after success. Delete completed or queued jobs with `DELETE /v1/jobs/{id}`. Health: `GET /health`. Generated portraits are explicitly marked as AI generated in job metadata.
 
@@ -87,7 +125,7 @@ For custom edits use `preset=custom_edit` and `prompt=...` with an image. For te
 
 - Per-app quotas, per-end-user authorisation, consent, retention TTL, encrypted storage and backup/deletion policies; do not expose the development server directly to the internet.
 - Separate identity-document workflow: non-generative cropping and background replacement with no face alteration; preserve the original for KYC, require recapture when source pose or eyes do not meet requirements. Never use generative output for verification or official identity documents.
-- Dedicated worker authentication, shared transactional queue, retries, dead-letter handling, idempotency, signed callbacks, monitoring and audit events.
+- Dedicated worker authentication, shared transactional queue, retries, dead-letter handling, idempotency, monitoring and audit events.
 - Content and abuse controls; independent model quality, identity fidelity, memory and concurrency evaluation. Human review before replacing profile photos.
 - Admin dashboard, app registration and key rotation, deployment via launchd and an HTTPS gateway, CI and automated tests.
 - Make the repository private if proprietary; never commit images, app credentials or model caches.

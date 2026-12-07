@@ -600,3 +600,45 @@ def test_failure_reason_is_shown(console, monkeypatch):
         job = wait_try(client)[0]
         assert job["status"] == "failed" and "Hugging Face" in job["error"]
         assert not service.path_for(job["id"]).exists()
+
+
+def test_callback_when_job_finishes(env, monkeypatch):
+    import hashlib
+    import hmac
+    sent = []
+    monkeypatch.setattr(service, "post_callback", lambda url, body, headers: sent.append((url, body, headers)) or True)
+    url = "https://abc.supabase.co/functions/v1/image-done?t=1"
+    with TestClient(service.app) as client:
+        for bad in ("http://abc.supabase.co/x", "https://evil.example/x", "https://192.168.1.2/x", "https://abc.supabase.co:8443/x"):
+            assert client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x", "callback_url": bad}).status_code == 400
+        job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x", "callback_url": url}).json()
+        wait_done(client, f"/v1/jobs/{job['id']}")
+        for _ in range(100):
+            if sent:
+                break
+            time.sleep(0.05)
+    assert len(sent) == 1
+    got_url, body, headers = sent[0]
+    payload = json.loads(body)
+    assert got_url == url and payload["event"] == "job.finished" and payload["id"] == job["id"]
+    assert payload["status"] == "succeeded" and payload["result"] == f"/v1/jobs/{job['id']}/image"
+    secret = hashlib.sha256(KEY_A.encode()).hexdigest()  # the receiver only needs its own app key
+    expected = hmac.new(secret.encode(), headers["X-GetImage-Timestamp"].encode() + b"." + body, hashlib.sha256).hexdigest()
+    assert headers["X-GetImage-Signature"] == "sha256=" + expected
+    for _ in range(100):  # the URL is not kept after delivery
+        with service.db() as c:
+            kept = c.execute("SELECT callback FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+        if kept is None:
+            break
+        time.sleep(0.05)
+    assert kept is None
+
+
+def test_update_refused_while_a_face_trains(console, monkeypatch):
+    monkeypatch.setattr(service.system, "update", lambda: pytest.fail("must not update"))
+    with console_client() as client:
+        login(client, "kabeer")
+        with service.db() as c:
+            c.execute("INSERT INTO faces (id, owner, name, token, status, created) VALUES ('f', 'console:kabeer', 'Me', 'zqx', 'training', 0)")
+        r = client.post("/admin/api/system/update", headers=CHANGE)
+        assert r.status_code == 409 and "face is training" in r.json()["detail"]

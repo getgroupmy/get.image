@@ -8,6 +8,8 @@ import sqlite3
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -58,6 +60,10 @@ MIN_FACE_PHOTOS, MAX_FACE_PHOTOS = 10, 60
 FACE_PORTRAIT = ("Studio headshot photo of {token}: facing the camera straight on, eyes open and looking into the lens, "
                  "neutral expression, plain white background, soft even front lighting, black collared shirt.")
 TRAIN_CANCEL = threading.Event()
+# Hosts get.image may call back when a job finishes. A leading dot allows any subdomain. Callbacks go only to
+# these hosts over HTTPS, so a leaked app key cannot make the Mac mini call into the home network.
+CALLBACK_HOSTS = [h.strip().lower() for h in os.environ.get("GET_IMAGE_CALLBACK_HOSTS", ".supabase.co").split(",") if h.strip()]
+CALLBACK_DELAYS = (0, 10, 60, 300)  # seconds before each try
 PORTRAIT_SIZE = (896, 1152)  # 7:9, like a 35x45 mm photo
 SQUARE_SIZE = (1024, 1024)
 STOP = threading.Event()
@@ -127,11 +133,12 @@ def initialize():
         pass
     with db() as c:
         interrupted = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='running'")]
-        c.execute("UPDATE jobs SET status='failed', prompt='' WHERE status='running'")
+        c.execute("UPDATE jobs SET status='failed', prompt='', error='Cut off by a restart' WHERE status='running'")
         c.execute("UPDATE usage SET status='failed', finished=? WHERE status='running'", (time.time(),))
     # Jobs cut off by a crash or restart must not leave user uploads on disk.
     for job_id in interrupted:
         shutil.rmtree(path_for(job_id), ignore_errors=True)
+        send_callback(job_id)
     with db() as c:
         cut = [r["id"] for r in c.execute("SELECT id FROM faces WHERE status='training'")]
         c.execute("UPDATE faces SET status='failed', error='Training was cut off by a restart' WHERE status='training'")
@@ -157,7 +164,8 @@ def setup_storage():
         c.execute("CREATE TABLE IF NOT EXISTS usage (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, finished REAL)")
         c.execute("CREATE TABLE IF NOT EXISTS audit (at REAL NOT NULL, action TEXT NOT NULL, target TEXT, by TEXT, origin TEXT)")
         add_columns(c, "jobs", {"seed": "INTEGER", "model": "TEXT", "face": "TEXT", "recipe": "TEXT",
-                                "starred": "INTEGER NOT NULL DEFAULT 0", "error": "TEXT"})
+                                "starred": "INTEGER NOT NULL DEFAULT 0", "error": "TEXT",
+                                "callback": "TEXT"})
         # Faces trained from a console user's own photos. Photos and the trained add-on stay on this Mac.
         c.execute("CREATE TABLE IF NOT EXISTS faces (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, trained REAL, progress REAL NOT NULL DEFAULT 0, error TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL, created REAL NOT NULL, last_login REAL)")
@@ -449,6 +457,64 @@ def run_training(face):
         shutil.rmtree(directory / "train", ignore_errors=True)
         (directory / "lora.new").unlink(missing_ok=True)
 
+# --- callbacks: tell the app when its job has finished -------------------------------
+
+def check_callback(url):
+    if not url:
+        return None
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    allowed = any(host == h or (h.startswith(".") and host.endswith(h)) for h in CALLBACK_HOSTS)
+    if len(url) > 500 or parts.scheme != "https" or parts.username or parts.password or parts.port not in (None, 443) or not allowed:
+        raise HTTPException(400, "callback_url must be https on an allowed host: " + (", ".join(CALLBACK_HOSTS) or "none"))
+    return url
+
+def signing_secret(application):
+    """Callbacks are signed with the SHA-256 of the app's key, so the app can check them without a new secret."""
+    if application in KEYS:
+        return key_hash(KEYS[application])
+    with db() as c:
+        row = c.execute("SELECT key_hash FROM clients WHERE name=?", (application,)).fetchone()
+    return row["key_hash"] if row else None
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+def post_callback(url, body, headers):
+    """One delivery attempt; True on a 2xx answer."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with opener.open(request, timeout=10) as r:
+            return 200 <= r.status < 300
+    except Exception:  # noqa: BLE001 - any failure is retried
+        return False
+
+def send_callback(job_id):
+    """If the job asked for a callback, POST its status there in the background, retrying a few times."""
+    with db() as c:
+        row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if row is None or not row["callback"]:
+        return
+    secret = signing_secret(row["owner"])
+    if secret is None:
+        return
+    body = json.dumps({"event": "job.finished", **public_job(row), "finished_at": iso(time.time())}).encode()
+    def deliver():
+        for delay in CALLBACK_DELAYS:
+            if delay and STOP.wait(delay):
+                return
+            stamp = str(int(time.time()))
+            signature = hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+            if post_callback(row["callback"], body, {"Content-Type": "application/json", "User-Agent": "get.image",
+                                                     "X-GetImage-Timestamp": stamp,
+                                                     "X-GetImage-Signature": "sha256=" + signature}):
+                break
+        with db() as c:  # the URL may carry a token, so it is not kept once used
+            c.execute("UPDATE jobs SET callback=NULL WHERE id=?", (job_id,))
+    threading.Thread(target=deliver, daemon=True).start()
+
 def worker():
     while not STOP.is_set():
         row = claim()
@@ -470,6 +536,7 @@ def worker():
         with db() as c:
             c.execute("UPDATE jobs SET status=?, prompt='', error=? WHERE id=?", (status, reason, row["id"]))
             c.execute("UPDATE usage SET status=?, finished=? WHERE job_id=?", (status, time.time(), row["id"]))
+        send_callback(row["id"])
 
 @asynccontextmanager
 async def lifespan(app):
@@ -536,7 +603,7 @@ def save_upload(upload, target):
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
         raise HTTPException(400, "Invalid or unsupported image")
 
-def create_job(application, preset, prompt, image, reference=None, model=None, face=None):
+def create_job(application, preset, prompt, image, reference=None, model=None, face=None, callback=None):
     """reference: an optional second image the instructions can refer to (custom edits only).
     model and face (a trained face row) are console options; the public API uses the default model."""
     model = model or DEFAULT_MODEL
@@ -576,11 +643,11 @@ def create_job(application, preset, prompt, image, reference=None, model=None, f
             if active_jobs(application, c) >= MAX_ACTIVE_JOBS:
                 raise HTTPException(429, "Application queue full")
             now = time.time()
-            c.execute("INSERT INTO jobs (id, owner, preset, prompt, status, created, seed, model, face, recipe) "
-                      "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            c.execute("INSERT INTO jobs (id, owner, preset, prompt, status, created, seed, model, face, recipe, callback) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                       (job_id, application, preset, prompt, "queued", now, secrets.randbelow(2**31), model,
                        face["id"] if face is not None else None,
-                       recipe if application.startswith(CONSOLE_PREFIX) else None))
+                       recipe if application.startswith(CONSOLE_PREFIX) else None, callback))
             c.execute("INSERT INTO usage (job_id, owner, preset, status, created) VALUES (?,?,?,?,?)",
                       (job_id, application, preset, "queued", now))
     except Exception:
@@ -615,9 +682,10 @@ def delete_job(job_id, application):
 # Backend API: trusted application servers holding an app key.
 
 @app.post("/v1/jobs", status_code=202)
-def submit(preset: str = Form("custom_edit"), prompt: str = Form(""),
+def submit(preset: str = Form("custom_edit"), prompt: str = Form(""), callback_url: str = Form(""),
            image: UploadFile | None = File(None), application: str = Depends(owner)):
-    return create_job(application, preset, prompt, image)
+    """callback_url (optional): get.image POSTs the finished job's status there, signed; see the README."""
+    return create_job(application, preset, prompt, image, callback=check_callback(callback_url.strip()))
 
 @app.get("/v1/jobs/{job_id}")
 def status(job_id: str, application: str = Depends(owner)):
@@ -1056,6 +1124,8 @@ def console_update(request: Request, user: dict = Depends(need("system.update"))
     with db() as c:
         if c.execute("SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]:
             raise HTTPException(409, "An image is being made right now; try again when it has finished")
+        if c.execute("SELECT COUNT(*) FROM faces WHERE status='training'").fetchone()[0]:
+            raise HTTPException(409, "A face is training; updating now would restart get.image and lose it. Try again when it has finished")
     try:
         result = system.update()
     except system.UpdateError as exc:
