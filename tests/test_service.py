@@ -684,3 +684,83 @@ def test_stopping_mid_training_keeps_checkpoints(console, monkeypatch):
     assert service.latest_checkpoint(fid) is not None and (service.face_dir(fid) / "train.json").exists()
     with service.db() as c:
         assert c.execute("SELECT status FROM faces WHERE id=?", (fid,)).fetchone()[0] == "training"
+
+
+def test_portrait_redo_with_reference_and_comment(env):
+    _, calls = env
+    with TestClient(service.app) as client:
+        files = {"image": ("a.png", png(), "image/png"), "reference": ("b.png", png(color="white"), "image/png")}
+        assert client.post("/v1/jobs", headers=A, data={"preset": "professional_portrait", "comment": "x" * 201},
+                           files=files).status_code == 400
+        assert client.post("/v1/jobs", headers=A, data={"preset": "white_background", "comment": "lighter"},
+                           files={"image": ("a.png", png(), "image/png")}).status_code == 400
+        r = client.post("/v1/jobs", headers=A, data={"preset": "professional_portrait", "comment": "lighter shirt\nplease"},
+                        files=files)
+        assert r.status_code == 202, r.text
+        wait_done(client, f"/v1/jobs/{r.json()['id']}")
+    cmd = calls[-1]
+    prompt = next(a for a in cmd if a.startswith("--prompt="))
+    assert service.PRESETS["professional_portrait"] in prompt and "Image 2" in prompt
+    assert '"lighter shirt please"' in prompt and prompt.endswith("Do not change any facial features.")
+    paths = cmd[cmd.index("--image-paths") + 1:]
+    assert [p.rsplit("/", 1)[-1] for p in paths] == ["input.png", "ref.png"]
+
+
+def test_feedback_after_the_job_is_deleted(console):
+    with console_client() as client:
+        job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).json()
+        wait_done(client, f"/v1/jobs/{job['id']}")
+        assert client.delete(f"/v1/jobs/{job['id']}", headers=A).status_code == 204
+        assert client.post(f"/v1/jobs/{job['id']}/feedback", headers=B, data={"kept": "true"}).status_code == 404
+        assert client.post("/v1/jobs/nope/feedback", headers=A, data={"kept": "true"}).status_code == 404
+        r = client.post(f"/v1/jobs/{job['id']}/feedback", headers=A, data={"kept": "false", "comment": "too dark"})
+        assert r.status_code == 200
+        r = client.post(f"/v1/jobs/{job['id']}/feedback", headers=A, data={"kept": "true", "comment": "fine now"})
+        login(client, "kabeer")
+        fb = client.get("/admin/api/feedback").json()
+        assert fb["totals"] == [{"app": "get.ride", "preset": "generate", "count": 1, "kept": 1}]
+        assert [c["comment"] for c in fb["comments"]] == ["fine now"]
+
+
+def test_image_jobs_pause_training(console, monkeypatch):
+    runs = []
+    def model(cmd, cwd, **kw):
+        if cmd[0] != "mflux-train":
+            runs.append("image")
+            Image.new("RGB", (768, 992), "white").save(Path(cmd[cmd.index("--output") + 1]))
+            return
+        config = json.loads((Path(cwd) / "train.json").read_text())
+        out = Path(config["checkpoint"]["output_path"])
+        out.mkdir(parents=True, exist_ok=True)
+        freq = config["checkpoint"]["save_frequency"]
+        if not runs:  # first run: a checkpoint, then wait until something stops it
+            runs.append("train")
+            (out / f"{freq:07d}_checkpoint.zip").write_bytes(b"")
+            for _ in range(400):
+                if kw["cancel"]():
+                    raise RuntimeError("Model run interrupted")
+                time.sleep(0.05)
+            raise AssertionError("training was not paused")
+        runs.append("resume" if cmd[1] == "--resume" else "fresh")
+        with zipfile.ZipFile(out / f"{freq * 20:07d}_checkpoint.zip", "w") as z:
+            z.writestr(f"{freq * 20:07d}_adapter.safetensors", b"lora")
+    monkeypatch.setattr(service, "run_model", model)
+    monkeypatch.setattr(service.shutil, "which", lambda name: "/usr/bin/" + name)
+    with console_client() as client:
+        login(client, "kabeer")
+        fid = client.post("/admin/api/faces", headers=CHANGE, data={"name": "Me"}).json()["id"]
+        client.post(f"/admin/api/faces/{fid}/photos", headers=CHANGE,
+                    files=[("photos", (f"{i}.png", png(), "image/png")) for i in range(10)])
+        client.post(f"/admin/api/faces/{fid}/train", headers=CHANGE)
+        for _ in range(100):
+            if runs:
+                break
+            time.sleep(0.05)
+        job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).json()
+        wait_done(client, f"/v1/jobs/{job['id']}")
+        for _ in range(200):
+            face = client.get("/admin/api/faces").json()["faces"][0]
+            if face["status"] == "ready":
+                break
+            time.sleep(0.05)
+    assert runs == ["train", "image", "resume"] and face["status"] == "ready"

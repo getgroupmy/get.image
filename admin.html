@@ -86,6 +86,7 @@
     <button data-tab="faces">Faces</button>
     <button data-tab="jobs">Jobs</button>
     <button data-tab="users">Users</button>
+    <button data-tab="feedback">Feedback</button>
     <button data-tab="audit">Audit</button>
     <button data-tab="changes">Changelog</button>
     <button data-tab="account">Account</button>
@@ -181,7 +182,7 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
     <div class="warnbox">Teach the model a face from real photos, so portraits keep that person's own face, beard and hair. Only add photos of yourself, or of someone who has agreed. Photos and the trained face stay on this Mac mini; deleting a face deletes both.</div>
     <div class="card">
       <h2>Add a face</h2>
-      <p class="mute">Then add 15–30 clear photos: different days, angles, light and clothes, the face filling a good part of the picture, no sunglasses, nobody else in the shot. Training runs on the Mac mini when no image is waiting and takes several hours, so start it in the evening. Image jobs started during training wait until it finishes.</p>
+      <p class="mute">Then add 15–30 clear photos: different days, angles, light and clothes, the face filling a good part of the picture, no sunglasses, nobody else in the shot. Training runs on the Mac mini and takes several hours, so start it in the evening. When an image is asked for, training pauses, the image is made, and training carries on from its last checkpoint.</p>
       <div class="bar"><input id="fName" placeholder="Name, e.g. Me" maxlength="40"><button class="btn primary" id="fAdd">Add face</button></div>
       <div id="fErr" class="err"></div>
     </div>
@@ -205,6 +206,13 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
     </div>
     <div class="card"><h2>Users</h2><div class="scroll"><table id="users"></table></div></div>
     <div class="card"><h2>Roles</h2><div class="scroll"><table id="roles"></table></div></div>
+  </section>
+
+  <section id="tab-feedback" class="tab hide">
+    <div class="card"><h2>Kept or not, last 30 days</h2>
+      <p class="mute">Apps report whether people kept their picture, with an optional comment (<code>POST /v1/jobs/{id}/feedback</code>). Use it to improve the portrait instruction. Text only, deleted after <span id="fbDays">180</span> days.</p>
+      <div class="scroll"><table id="fbTotals"></table></div></div>
+    <div class="card"><h2>What people said</h2><div class="scroll"><table id="fbComments"></table></div></div>
   </section>
 
   <section id="tab-audit" class="tab hide">
@@ -296,7 +304,7 @@ const PRESETS = { professional_portrait: "Professional portrait", white_backgrou
 
 let me = { perms: [] };
 const may = p => me.perms.includes(p);
-const TAB_PERM = { overview: "overview.view", apps: "overview.view", try: "try.use", faces: "try.use", jobs: "jobs.view", users: "users.manage", audit: "audit.view" };
+const TAB_PERM = { overview: "overview.view", apps: "overview.view", try: "try.use", faces: "try.use", feedback: "overview.view", jobs: "jobs.view", users: "users.manage", audit: "audit.view" };
 let tab = "overview";
 
 async function loadMe() {
@@ -321,7 +329,7 @@ function go(t) {
   tab = t; clearTimeout(polling);
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
   document.querySelectorAll(".tab").forEach(s => s.classList.toggle("hide", s.id !== "tab-" + t));
-  ({ overview: loadOverview, apps: loadApps, try: loadTry, faces: loadFaces, jobs: loadJobs, users: loadUsers, audit: loadAudit, changes: loadChanges })[t]?.()
+  ({ overview: loadOverview, apps: loadApps, try: loadTry, faces: loadFaces, feedback: loadFeedback, jobs: loadJobs, users: loadUsers, audit: loadAudit, changes: loadChanges })[t]?.()
     .catch(e => notice("Could not load", h("p", {}, e.message)));
 }
 $("nav").addEventListener("click", e => { if (e.target.dataset.tab) go(e.target.dataset.tab); });
@@ -556,6 +564,16 @@ $("uGo").onclick = async () => {
 };
 
 // --- audit ----------------------------------------------------------------------------
+async function loadFeedback() {
+  const r = await api("/feedback");
+  $("fbDays").textContent = r.keep_days;
+  tbl($("fbTotals"), ["App", "What", "Results", "Kept"], r.totals.map(t => h("tr", {},
+    h("td", {}, t.app), h("td", {}, PRESETS[t.preset] || t.preset), h("td", {}, String(t.count)),
+    h("td", {}, `${t.kept} (${Math.round(100 * t.kept / t.count)}%)`))), "No feedback yet.");
+  tbl($("fbComments"), ["When", "App", "Kept", "Comment"], r.comments.map(c => h("tr", {},
+    h("td", {}, when(c.at)), h("td", {}, c.app), h("td", {}, pill(c.kept ? "kept" : "not kept", c.kept ? "succeeded" : "failed")),
+    h("td", { class: "body" }, c.comment))), "No comments yet.");
+}
 async function loadAudit() {
   const r = await api("/audit");
   tbl($("audit"), ["When", "What", "Detail", "By", "From"], r.events.map(e => h("tr", {},
@@ -630,8 +648,8 @@ async function loadFaces() {
     return h("div", { class: "card" },
       h("h2", {}, f.name, " ", pill(FACE_STATUS[f.status] || f.status, f.status === "ready" ? "succeeded" : f.status === "failed" ? "failed" : "queued")),
       f.status === "training" ? h("div", {}, h("div", { class: "meter" }, h("i", { style: `width:${Math.round(f.progress * 100)}%` })),
-        h("p", { class: "mute" }, `${Math.round(f.progress * 100)}% · image jobs wait until training finishes`)) : "",
-      f.status === "queued" ? h("p", { class: "mute" }, r.jobs_waiting ? `Starts after ${r.jobs_waiting} image job(s) finish.` : "Starting…") : "",
+        h("p", { class: "mute" }, `${Math.round(f.progress * 100)}% · pauses while images are made`)) : "",
+      f.status === "queued" ? h("p", { class: "mute" }, r.jobs_waiting ? `Paused: carries on after ${r.jobs_waiting} image job(s).` : "Starting…") : "",
       f.error ? h("p", { class: "err" }, f.error) : "",
       f.usable ? h("p", { class: "mute" }, `Trained ${when(f.trained_at)}. In Try it, pick this face.`) : "",
       h("p", { class: "mute" }, `${n} photo${n === 1 ? "" : "s"}${n < r.min_photos ? ` · add at least ${r.min_photos - n} more to train` : ""}`),
@@ -643,7 +661,7 @@ async function loadFaces() {
       h("div", { class: "bar" },
         busy ? "" : h("button", { class: "btn", onclick: () => input.click() }, "Add photos"),
         busy ? "" : h("button", { class: "btn primary", disabled: n < r.min_photos, onclick: async () => {
-          if (!await ask(f.usable ? "Train again?" : "Start training?", `Training uses all ${n} photos, takes several hours and holds up image jobs until it finishes.${f.usable ? " The current trained face keeps working until the new one is ready." : ""}`, "Start training")) return;
+          if (!await ask(f.usable ? "Train again?" : "Start training?", `Training uses all ${n} photos and takes several hours. It pauses whenever an image is made.${f.usable ? " The current trained face keeps working until the new one is ready." : ""}`, "Start training")) return;
           api(`/faces/${f.id}/train`, { method: "POST" }).then(loadFaces).catch(e => notice("Not started", h("p", {}, e.message)));
         } }, f.usable ? "Train again" : "Train"),
         busy ? h("button", { class: "btn", onclick: async () => {

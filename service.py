@@ -64,6 +64,14 @@ TRAIN_CANCEL = threading.Event()
 # these hosts over HTTPS, so a leaked app key cannot make the Mac mini call into the home network.
 CALLBACK_HOSTS = [h.strip().lower() for h in os.environ.get("GET_IMAGE_CALLBACK_HOSTS", ".supabase.co").split(",") if h.strip()]
 CALLBACK_DELAYS = (0, 10, 60, 300)  # seconds before each try
+# A portrait can be redone with the current one as image 2 and a short comment from the person ("lighter shirt").
+# get.image writes the instruction, so improving the wording here improves every app at once.
+REFERENCE_LOOK = (" Image 2 is an earlier portrait of the same person: copy its clothing, lighting and framing, "
+                  "but take the face only from image 1.")
+KEEP_FACE = " Do not change any facial features."
+MAX_COMMENT = 200
+FEEDBACK_DAYS = 180  # feedback is text only and is deleted after this
+TRAIN_PAUSE = threading.Event()  # set when an image job arrives during training: training stops and resumes later
 PORTRAIT_SIZE = (896, 1152)  # 7:9, like a 35x45 mm photo
 SQUARE_SIZE = (1024, 1024)
 STOP = threading.Event()
@@ -166,6 +174,9 @@ def setup_storage():
                                 "starred": "INTEGER NOT NULL DEFAULT 0", "error": "TEXT",
                                 "callback": "TEXT"})
         # Faces trained from a console user's own photos. Photos and the trained add-on stay on this Mac.
+        # What people thought of a result: kept or not, and their comment. No image, no prompt.
+        c.execute("CREATE TABLE IF NOT EXISTS feedback (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, kept INTEGER NOT NULL, comment TEXT, created REAL NOT NULL)")
+        c.execute("DELETE FROM feedback WHERE created < ?", (time.time() - FEEDBACK_DAYS * 86400,))
         c.execute("CREATE TABLE IF NOT EXISTS faces (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, trained REAL, progress REAL NOT NULL DEFAULT 0, error TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL, created REAL NOT NULL, last_login REAL)")
     key_file = ROOT / "session.key"
@@ -294,7 +305,7 @@ def run_model(cmd, cwd, timeout=900, cancel=None, tick=None, log=None):
         next_tick = time.monotonic() + 30
         while proc.poll() is None:
             timed_out = time.monotonic() > deadline
-            if STOP.is_set() or timed_out or (cancel is not None and cancel.is_set()):
+            if STOP.is_set() or timed_out or (cancel is not None and cancel()):
                 proc.kill()
                 proc.wait()
                 raise TimeoutError("Model run timed out") if timed_out else RuntimeError("Model run interrupted")
@@ -441,9 +452,21 @@ def run_training(face):
             with db() as c:
                 c.execute("UPDATE faces SET progress=? WHERE id=?", (min(done / total, 0.99), face_id))
     TRAIN_CANCEL.clear()
+    TRAIN_PAUSE.clear()
+    checked = [0.0]
+    def should_stop():
+        """Stop for the Stop button, or pause when an image job is waiting: images go first."""
+        if TRAIN_CANCEL.is_set():
+            return True
+        if time.monotonic() - checked[0] > 5:
+            checked[0] = time.monotonic()
+            with db() as c:
+                if c.execute("SELECT 1 FROM jobs WHERE status='queued' LIMIT 1").fetchone():
+                    TRAIN_PAUSE.set()
+        return TRAIN_PAUSE.is_set()
     finished = True
     try:
-        run_model(cmd, directory, timeout=TRAIN_HOURS * 3600, cancel=TRAIN_CANCEL, tick=tick, log=directory / "train.log")
+        run_model(cmd, directory, timeout=TRAIN_HOURS * 3600, cancel=should_stop, tick=tick, log=directory / "train.log")
         latest = latest_checkpoint(face_id)
         if latest is None or int(latest.name.split("_")[0]) < total:
             raise RuntimeError("Training stopped before the last step")
@@ -457,6 +480,11 @@ def run_training(face):
     except Exception:  # noqa: BLE001 - any failure is reported on the face
         if STOP.is_set() and not TRAIN_CANCEL.is_set():
             finished = False  # get.image is shutting down: keep the checkpoints, the next start resumes
+            return
+        if TRAIN_PAUSE.is_set() and not TRAIN_CANCEL.is_set():
+            finished = False  # an image job is waiting: it runs first, then training resumes from its checkpoint
+            with db() as c:
+                c.execute("UPDATE faces SET status='queued' WHERE id=?", (face_id,))
             return
         error = "Stopped" if TRAIN_CANCEL.is_set() else \
             "Training did not finish. The Mac may have run out of memory; see train.log on the Mac mini."
@@ -620,7 +648,14 @@ def save_upload(upload, target):
     except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
         raise HTTPException(400, "Invalid or unsupported image")
 
-def create_job(application, preset, prompt, image, reference=None, model=None, face=None, callback=None):
+def clean_comment(text):
+    """A person's short request, as one line of plain text."""
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in (text or "")).split())
+    if len(text) > MAX_COMMENT:
+        raise HTTPException(400, f"comment: up to {MAX_COMMENT} characters")
+    return text
+
+def create_job(application, preset, prompt, image, reference=None, model=None, face=None, callback=None, comment=""):
     """reference: an optional second image the instructions can refer to (custom edits only).
     model and face (a trained face row) are console options; the public API uses the default model."""
     model = model or DEFAULT_MODEL
@@ -633,16 +668,22 @@ def create_job(application, preset, prompt, image, reference=None, model=None, f
     if len(prompt) > 1500:
         raise HTTPException(400, "Prompt too long")
     recipe = prompt.strip() if preset in ("custom_edit", "generate") else ""
+    comment = clean_comment(comment)
+    if comment and preset != "professional_portrait":
+        raise HTTPException(400, "A comment works only with professional_portrait; use prompt for your own edits")
     if preset in PRESETS:
         prompt = PRESETS[preset]
+        if preset == "professional_portrait" and (reference is not None or comment):
+            prompt += (REFERENCE_LOOK if reference is not None else "") + \
+                (f' The person asked for this change, which comes before anything above: "{comment}".' if comment else "") + KEEP_FACE
     elif preset == "face_portrait":
         prompt = ""
     elif not prompt.strip():
         raise HTTPException(400, "Prompt required")
     if (preset in ("generate", "face_portrait")) != (image is None):
         raise HTTPException(400, "An input image is required only for editing")
-    if reference is not None and preset != "custom_edit":
-        raise HTTPException(400, "A reference image works only with your own instructions")
+    if reference is not None and preset not in ("custom_edit", "professional_portrait"):
+        raise HTTPException(400, "A second image works only with custom_edit or professional_portrait")
     # Cheap early check so a full queue does not cost decoding work; the
     # authoritative check is repeated in the insert transaction below.
     if active_jobs(application) >= MAX_ACTIVE_JOBS:
@@ -700,9 +741,13 @@ def delete_job(job_id, application):
 
 @app.post("/v1/jobs", status_code=202)
 def submit(preset: str = Form("custom_edit"), prompt: str = Form(""), callback_url: str = Form(""),
-           image: UploadFile | None = File(None), application: str = Depends(owner)):
-    """callback_url (optional): get.image POSTs the finished job's status there, signed; see the README."""
-    return create_job(application, preset, prompt, image, callback=check_callback(callback_url.strip()))
+           comment: str = Form(""), image: UploadFile | None = File(None), reference: UploadFile | None = File(None),
+           application: str = Depends(owner)):
+    """callback_url (optional): get.image POSTs the finished job's status there, signed; see the README.
+    reference (optional): a second image, e.g. the current portrait to keep its look.
+    comment (optional, professional_portrait): the person's own short request, up to 200 characters."""
+    return create_job(application, preset, prompt, image, reference=reference,
+                      callback=check_callback(callback_url.strip()), comment=comment)
 
 @app.get("/v1/jobs/{job_id}")
 def status(job_id: str, application: str = Depends(owner)):
@@ -711,6 +756,21 @@ def status(job_id: str, application: str = Depends(owner)):
 @app.get("/v1/jobs/{job_id}/image")
 def result(job_id: str, application: str = Depends(owner)):
     return result_file(job_id, application)
+
+@app.post("/v1/jobs/{job_id}/feedback")
+def feedback(job_id: str, kept: bool = Form(...), comment: str = Form(""), application: str = Depends(owner)):
+    """Whether the person kept the result, and what they said. Works after the job is deleted. Text only."""
+    comment = " ".join("".join(ch if ch.isprintable() else " " for ch in comment).split())
+    if len(comment) > 500:
+        raise HTTPException(400, "comment: up to 500 characters")
+    with db() as c:
+        row = c.execute("SELECT preset FROM usage WHERE job_id=? AND owner=?", (job_id, application)).fetchone()
+        if not row:
+            raise HTTPException(404, "Job not found")
+        c.execute("INSERT INTO feedback VALUES (?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET kept=excluded.kept, "
+                  "comment=excluded.comment, created=excluded.created",
+                  (job_id, application, row["preset"], int(kept), comment or None, time.time()))
+    return {"ok": True}
 
 @app.delete("/v1/jobs/{job_id}", status_code=204)
 def delete(job_id: str, application: str = Depends(owner)):
@@ -927,6 +987,19 @@ def console_try_star(job_id: str, starred: bool = Form(...), user: dict = Depend
 @admin.delete("/api/try/{job_id}", status_code=204, dependencies=changes)
 def console_try_delete(job_id: str, user: dict = Depends(need("try.use"))):
     delete_job(job_id, try_owner(user))
+
+@admin.get("/api/feedback")
+def console_feedback(user: dict = Depends(need("overview.view"))):
+    """What people thought of their results, to tune the portrait instruction."""
+    since = time.time() - 30 * 86400
+    with db() as c:
+        totals = c.execute("SELECT owner, preset, COUNT(*) n, SUM(kept) kept FROM feedback WHERE created >= ? "
+                           "GROUP BY owner, preset ORDER BY n DESC", (since,)).fetchall()
+        recent = c.execute("SELECT * FROM feedback WHERE comment IS NOT NULL ORDER BY created DESC LIMIT 200").fetchall()
+    return {"days": 30, "keep_days": FEEDBACK_DAYS,
+            "totals": [{"app": r["owner"], "preset": r["preset"], "count": r["n"], "kept": r["kept"] or 0} for r in totals],
+            "comments": [{"app": r["owner"], "preset": r["preset"], "kept": bool(r["kept"]), "comment": r["comment"],
+                          "at": iso(r["created"])} for r in recent]}
 
 # --- faces: teach the model a person from their own photos ---
 

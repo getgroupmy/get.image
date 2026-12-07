@@ -51,7 +51,7 @@ Public HTTPS is `https://image.getcdn.link`, served by the `GET.route Mac` Cloud
 
 Star the results you like: they become favourites in Try it (preset, model, face and your instructions), so a good recipe can be reused.
 
-The model does not learn from use by itself. To make it keep a person's real face, use the **Faces** tab: add 15–30 real photos of the person (only yourself, or someone who agreed), then Train. get.image runs `mflux-train` on the Mac mini to make a LoRA add-on for FLUX.2 Klein (trained on `flux2-klein-base-4b`, about 8 GB more to download; `GET_IMAGE_TRAIN_STEPS` defaults to 1000). It runs when no image job is waiting and takes several hours; image jobs started meanwhile wait. Training saves a checkpoint every 5%; if get.image restarts (an update, a crash or a reboot), it resumes from the newest one. If training fails on memory, lower `GET_IMAGE_TRAIN_RESOLUTION` (default 768) to 512; `train.log` sits in the face's folder under `GET_IMAGE_DATA/faces/`. Then choose the face in Try it, for example with "Portrait from a trained face", which needs no photo. A few starred results can be added to a face's photos and the face trained again, so it learns the look you picked. Face photos and the trained add-on stay on the Mac mini until the face is deleted; they are never committed.
+The model does not learn from use by itself. To make it keep a person's real face, use the **Faces** tab: add 15–30 real photos of the person (only yourself, or someone who agreed), then Train. get.image runs `mflux-train` on the Mac mini to make a LoRA add-on for FLUX.2 Klein (trained on `flux2-klein-base-4b`, about 8 GB more to download; `GET_IMAGE_TRAIN_STEPS` defaults to 1000). It takes several hours. Training saves a checkpoint every 5%; if get.image restarts (an update, a crash or a reboot), it resumes from the newest one. Image jobs go first: when one arrives, training stops, the job runs, and training resumes from its newest checkpoint, losing at most 5%. If training fails on memory, lower `GET_IMAGE_TRAIN_RESOLUTION` (default 768) to 512; `train.log` sits in the face's folder under `GET_IMAGE_DATA/faces/`. Then choose the face in Try it, for example with "Portrait from a trained face", which needs no photo. A few starred results can be added to a face's photos and the face trained again, so it learns the look you picked. Face photos and the trained add-on stay on the Mac mini until the face is deleted; they are never committed.
 
 Two layers of sign-in, as on get.sms: Cloudflare Access (application "get.image console", policy "GET.route admins") guards the path, and the service also verifies the Access login token itself; then console users sign in with a username and password. Roles: owner (everything, including users and updates), admin (everything except users and updates), operator (Try it and jobs), auditor (read only). Passwords are stored as scrypt hashes; sessions are signed cookies (12 hours, or 30 days with "Keep me signed in").
 
@@ -84,6 +84,14 @@ curl -X POST https://image.getcdn.link/v1/jobs \
   -F 'image=@portrait.jpg'
 ```
 
+### Redo a portrait with a comment
+
+To redo a portrait, send `preset=professional_portrait` with the real photo as `image`, the current portrait as `reference` (optional, keeps its look) and the person's own request as `comment` (optional, up to 200 characters, one line, e.g. "lighter shirt"). get.image writes the instruction: take the face only from `image`, copy clothing, lighting and framing from `reference`, apply the comment, and do not change facial features. Apps should not write their own model instructions; improvements to this wording then reach every app. `reference` also works with `custom_edit`, where `prompt` is the whole instruction. Limits on how often a person may redo are the app's to enforce.
+
+### Feedback
+
+`POST /v1/jobs/{id}/feedback` with `kept` (`true` or `false`: did the person keep the result) and an optional `comment` (up to 500 characters). It works after the job is deleted, the last answer for a job wins, and it stores text only: no image, no prompt. Feedback is kept for 180 days and shows in the console's Feedback tab, to tune the portrait instruction. Do not send photos for study or training without the person's consent; get.image has no endpoint for that.
+
 ### Callbacks
 
 Pass `callback_url` and get.image POSTs to it when the job finishes, instead of the app checking each job. The URL must be HTTPS on an allowed host: `GET_IMAGE_CALLBACK_HOSTS` in the env file, comma-separated, a leading dot allowing subdomains (default `.supabase.co`). get.image tries up to four times (at once, then after 10 s, 1 min and 5 min) until it gets a 2xx answer, does not follow redirects, and forgets the URL afterwards. A job cut off by a restart is reported as `failed`.
@@ -95,7 +103,7 @@ The body is JSON:
  "ai_generated": true, "official_id_eligible": false, "result": "/v1/jobs/…/image", "finished_at": "2026-12-07T10:00:00Z"}
 ```
 
-`status` is `succeeded` or `failed`. On success, download the image from `https://image.getcdn.link` + `result` with the app key. The callback carries no image and no prompt.
+`status` is `succeeded` or `failed`. Each app may have 10 jobs queued or running; beyond that `POST /v1/jobs` answers 429, so retry later. Jobs go one at a time, about a minute each; face training pauses while they run. On success, download the image from `https://image.getcdn.link` + `result` with the app key. The callback carries no image and no prompt.
 
 Check every callback before trusting it. `X-GetImage-Signature` is `sha256=` + the hex HMAC-SHA256 of `<X-GetImage-Timestamp>.<raw body>`, keyed with the hex SHA-256 of your app key. Reject it if the signature does not match or the timestamp is more than 5 minutes old. In a Supabase Edge Function:
 
