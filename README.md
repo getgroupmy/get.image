@@ -90,7 +90,15 @@ To redo a portrait, send `preset=professional_portrait` with the real photo as `
 
 ### Feedback
 
-`POST /v1/jobs/{id}/feedback` with `kept` (`true` or `false`: did the person keep the result) and an optional `comment` (up to 500 characters). It works after the job is deleted, the last answer for a job wins, and it stores text only: no image, no prompt. Feedback is kept for 180 days and shows in the console's Feedback tab, to tune the portrait instruction. Do not send photos for study or training without the person's consent; get.image has no endpoint for that.
+`POST /v1/jobs/{id}/feedback` with `kept` (`true` or `false`: did the person keep the result) and an optional `comment` (up to 500 characters). It works after the job is deleted, the last answer for a job wins, and it stores text only: no image, no prompt. Feedback is kept for 180 days and shows in the console's Feedback tab, to tune the portrait instruction. Photos go to the study endpoint below, and only with the person's consent.
+
+### Study photos (with consent)
+
+`POST /v1/study`, multipart, from the app's backend: `job_id` (a job of this app), `subject` (the app's opaque id for the person: 16–128 letters, digits, `-` or `_`, such as a salted hash; never a name, phone or ID number), `consent=true` (required: this person agreed to their photos being used to improve portraits), `consent_version` (optional, up to 40 characters, e.g. the date of the consent text), `kept` (`true`/`false`), `comment` (optional, up to 500 characters), `original` (the real portrait) and `result` (the AI picture), each JPEG, PNG or WEBP up to 10 MB. Up to 50 entries per subject. Answers 201 with `{"id", "delete_after_days": 90}`.
+
+`DELETE /v1/study?subject=...` deletes everything kept for that person from this app, for example when their account is erased; it answers `{"deleted": n}`.
+
+Study photos are stored only on the Mac mini under `GET_IMAGE_DATA/study/`, never committed, and deleted after 90 days (checked hourly). Owners see them in the console's Feedback tab and can delete a person there; admins and other roles cannot see them. They are used to check and tune the portrait instruction, for example as a test set showing whether faces stay the same; face training stays per person, in Faces.
 
 ### Callbacks
 

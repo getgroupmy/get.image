@@ -71,6 +71,9 @@ REFERENCE_LOOK = (" Image 2 is an earlier portrait of the same person: copy its 
 KEEP_FACE = " Do not change any facial features."
 MAX_COMMENT = 200
 FEEDBACK_DAYS = 180  # feedback is text only and is deleted after this
+STUDY_DAYS = 90  # study photos are deleted after this
+STUDY_PER_SUBJECT = 50
+SUBJECT = re.compile(r"[A-Za-z0-9_-]{16,128}")  # an app's opaque id for a person, e.g. a salted hash
 TRAIN_PAUSE = threading.Event()  # set when an image job arrives during training: training stops and resumes later
 PORTRAIT_SIZE = (896, 1152)  # 7:9, like a 35x45 mm photo
 SQUARE_SIZE = (1024, 1024)
@@ -97,10 +100,11 @@ PERMISSIONS = {
     "audit.view": "Check the audit trail",
     "users.manage": "Create console users and set their roles",
     "system.update": "Update get.image from the console",
+    "study.view": "See study photos people agreed to share",
 }
 ROLES = {
     "owner": {"perms": set(PERMISSIONS), "label": "Owner: everything, including console users and updates"},
-    "admin": {"perms": set(PERMISSIONS) - {"users.manage", "system.update"},
+    "admin": {"perms": set(PERMISSIONS) - {"users.manage", "system.update", "study.view"},
               "label": "Admin: everything except console users and updates"},
     "operator": {"perms": {"overview.view", "try.use", "jobs.view"}, "label": "Operator: Try it and jobs; no API keys"},
     "auditor": {"perms": {"overview.view", "jobs.view", "audit.view"}, "label": "Auditor: read only"},
@@ -136,6 +140,7 @@ def initialize():
     if team:
         ACCESS.update(team=team, aud=aud)
     setup_storage()
+    purge_study()
     try:
         system.note_startup()
     except Exception:  # noqa: BLE001 - the change log must never stop the service
@@ -177,6 +182,8 @@ def setup_storage():
         # What people thought of a result: kept or not, and their comment. No image, no prompt.
         c.execute("CREATE TABLE IF NOT EXISTS feedback (job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, preset TEXT NOT NULL, kept INTEGER NOT NULL, comment TEXT, created REAL NOT NULL)")
         c.execute("DELETE FROM feedback WHERE created < ?", (time.time() - FEEDBACK_DAYS * 86400,))
+        # Photos people agreed to share to improve portraits (real portrait and result), kept STUDY_DAYS.
+        c.execute("CREATE TABLE IF NOT EXISTS study (id TEXT PRIMARY KEY, job_id TEXT NOT NULL, owner TEXT NOT NULL, subject TEXT NOT NULL, preset TEXT NOT NULL, kept INTEGER NOT NULL, comment TEXT, consent_version TEXT, created REAL NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS faces (id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL, trained REAL, progress REAL NOT NULL DEFAULT 0, error TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS admin_users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL, created REAL NOT NULL, last_login REAL)")
     key_file = ROOT / "session.key"
@@ -554,8 +561,31 @@ def send_callback(job_id):
             c.execute("UPDATE jobs SET callback=NULL WHERE id=?", (job_id,))
     threading.Thread(target=deliver, daemon=True).start()
 
+def study_dir(study_id):
+    return ROOT / "study" / study_id
+
+def purge_study():
+    """Delete study photos older than STUDY_DAYS."""
+    with db() as c:
+        old = [r["id"] for r in c.execute("SELECT id FROM study WHERE created < ?", (time.time() - STUDY_DAYS * 86400,))]
+        c.execute("DELETE FROM study WHERE created < ?", (time.time() - STUDY_DAYS * 86400,))
+    for study_id in old:
+        shutil.rmtree(study_dir(study_id), ignore_errors=True)
+
+def delete_study(owner_name, subject):
+    with db() as c:
+        ids = [r["id"] for r in c.execute("SELECT id FROM study WHERE owner=? AND subject=?", (owner_name, subject))]
+        c.execute("DELETE FROM study WHERE owner=? AND subject=?", (owner_name, subject))
+    for study_id in ids:
+        shutil.rmtree(study_dir(study_id), ignore_errors=True)
+    return len(ids)
+
 def worker():
+    purge_due = [time.monotonic() + 3600]
     while not STOP.is_set():
+        if time.monotonic() > purge_due[0]:
+            purge_due[0] = time.monotonic() + 3600
+            purge_study()
         row = claim()
         if not row:
             face = claim_training()
@@ -771,6 +801,51 @@ def feedback(job_id: str, kept: bool = Form(...), comment: str = Form(""), appli
                   "comment=excluded.comment, created=excluded.created",
                   (job_id, application, row["preset"], int(kept), comment or None, time.time()))
     return {"ok": True}
+
+@app.post("/v1/study", status_code=201)
+def study_add(job_id: str = Form(...), subject: str = Form(...), consent: str = Form(""), consent_version: str = Form(""),
+              kept: bool = Form(...), comment: str = Form(""), original: UploadFile = File(...), result: UploadFile = File(...),
+              application: str = Depends(owner)):
+    """Photos a person agreed to share to improve portraits. consent must be "true": the app asked this person
+    for this use. subject is the app's opaque id for the person (e.g. a salted hash), never a name or phone."""
+    try:
+        if consent != "true":
+            raise HTTPException(400, "consent=true is required: only send photos of people who agreed to this use")
+        if not SUBJECT.fullmatch(subject):
+            raise HTTPException(400, "subject: 16-128 letters, digits, - or _ (an opaque id such as a salted hash)")
+        comment = " ".join("".join(ch if ch.isprintable() else " " for ch in comment).split())
+        if len(comment) > 500 or len(consent_version) > 40:
+            raise HTTPException(400, "comment: up to 500 characters; consent_version: up to 40")
+        with db() as c:
+            job = c.execute("SELECT preset FROM usage WHERE job_id=? AND owner=?", (job_id, application)).fetchone()
+            count = c.execute("SELECT COUNT(*) FROM study WHERE owner=? AND subject=?", (application, subject)).fetchone()[0]
+        if not job:
+            raise HTTPException(404, "Job not found")
+        if count >= STUDY_PER_SUBJECT:
+            raise HTTPException(429, f"Up to {STUDY_PER_SUBJECT} study entries per subject")
+        study_id = uuid.uuid4().hex
+        directory = study_dir(study_id)
+        directory.mkdir(mode=0o700, parents=True)
+        try:
+            save_upload(original, directory / "original.png")
+            save_upload(result, directory / "result.png")
+            with db() as c:
+                c.execute("INSERT INTO study VALUES (?,?,?,?,?,?,?,?,?)", (study_id, job_id, application, subject, job["preset"],
+                          int(kept), comment or None, consent_version or None, time.time()))
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+    finally:
+        original.file.close()
+        result.file.close()
+    return {"id": study_id, "delete_after_days": STUDY_DAYS}
+
+@app.delete("/v1/study")
+def study_delete(subject: str, application: str = Depends(owner)):
+    """Delete everything kept for this person, e.g. when their account is erased."""
+    if not SUBJECT.fullmatch(subject):
+        raise HTTPException(400, "Invalid subject")
+    return {"deleted": delete_study(application, subject)}
 
 @app.delete("/v1/jobs/{job_id}", status_code=204)
 def delete(job_id: str, application: str = Depends(owner)):
@@ -1000,6 +1075,31 @@ def console_feedback(user: dict = Depends(need("overview.view"))):
             "totals": [{"app": r["owner"], "preset": r["preset"], "count": r["n"], "kept": r["kept"] or 0} for r in totals],
             "comments": [{"app": r["owner"], "preset": r["preset"], "kept": bool(r["kept"]), "comment": r["comment"],
                           "at": iso(r["created"])} for r in recent]}
+
+@admin.get("/api/study")
+def console_study(user: dict = Depends(need("study.view"))):
+    with db() as c:
+        rows = c.execute("SELECT * FROM study ORDER BY created DESC LIMIT 200").fetchall()
+        total = c.execute("SELECT COUNT(*) n, COUNT(DISTINCT owner || ' ' || subject) people FROM study").fetchone()
+    return {"days": STUDY_DAYS, "count": total["n"], "people": total["people"],
+            "items": [{"id": r["id"], "app": r["owner"], "subject": r["subject"], "preset": r["preset"], "kept": bool(r["kept"]),
+                       "comment": r["comment"], "consent_version": r["consent_version"], "at": iso(r["created"]),
+                       "delete_at": iso(r["created"] + STUDY_DAYS * 86400)} for r in rows]}
+
+@admin.get("/api/study/{study_id}/{which}")
+def console_study_photo(study_id: str, which: str, user: dict = Depends(need("study.view"))):
+    if which not in ("original", "result") or not re.fullmatch(r"[0-9a-f]{32}", study_id):
+        raise HTTPException(404, "Not found")
+    path = study_dir(study_id) / f"{which}.png"
+    if not path.exists():
+        raise HTTPException(404, "Not found")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, no-store"})
+
+@admin.delete("/api/study", dependencies=changes)
+def console_study_delete(request: Request, app_name: str, subject: str, user: dict = Depends(need("study.view"))):
+    deleted = delete_study(app_name, subject)
+    audit("study.deleted", f"{app_name} {subject[:12]}… ({deleted})", user["username"], request)
+    return {"deleted": deleted}
 
 # --- faces: teach the model a person from their own photos ---
 

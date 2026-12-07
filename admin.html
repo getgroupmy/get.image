@@ -213,6 +213,9 @@ curl -s -X DELETE {BASE}/v1/jobs/$JOB_ID -H "Authorization: Bearer $KEY"</pre>
       <p class="mute">Apps report whether people kept their picture, with an optional comment (<code>POST /v1/jobs/{id}/feedback</code>). Use it to improve the portrait instruction. Text only, deleted after <span id="fbDays">180</span> days.</p>
       <div class="scroll"><table id="fbTotals"></table></div></div>
     <div class="card"><h2>What people said</h2><div class="scroll"><table id="fbComments"></table></div></div>
+    <div class="card hide" id="studyCard"><h2>Study photos</h2>
+      <p class="mute">Real portraits and results from people who agreed to share them (<code>POST /v1/study</code>). Owners only. Each is deleted after <span id="stDays">90</span> days, or when the app deletes the person. <span id="stCount"></span></p>
+      <div class="results" id="study"></div></div>
   </section>
 
   <section id="tab-audit" class="tab hide">
@@ -565,6 +568,8 @@ $("uGo").onclick = async () => {
 
 // --- audit ----------------------------------------------------------------------------
 async function loadFeedback() {
+  $("studyCard").classList.toggle("hide", !may("study.view"));
+  if (may("study.view")) loadStudy().catch(e => notice("Could not load study photos", h("p", {}, e.message)));
   const r = await api("/feedback");
   $("fbDays").textContent = r.keep_days;
   tbl($("fbTotals"), ["App", "What", "Results", "Kept"], r.totals.map(t => h("tr", {},
@@ -573,6 +578,23 @@ async function loadFeedback() {
   tbl($("fbComments"), ["When", "App", "Kept", "Comment"], r.comments.map(c => h("tr", {},
     h("td", {}, when(c.at)), h("td", {}, c.app), h("td", {}, pill(c.kept ? "kept" : "not kept", c.kept ? "succeeded" : "failed")),
     h("td", { class: "body" }, c.comment))), "No comments yet.");
+}
+async function loadStudy() {
+  const r = await api("/study");
+  $("stDays").textContent = r.days;
+  $("stCount").textContent = `${r.count} entr${r.count === 1 ? "y" : "ies"} from ${r.people} ${r.people === 1 ? "person" : "people"}.`;
+  $("study").replaceChildren(...r.items.map(i => h("div", { class: "result" },
+    h("div", { class: "pair" },
+      h("figure", { style: "flex:1" }, h("img", { src: `/admin/api/study/${i.id}/original`, alt: "Real portrait", loading: "lazy" }), h("figcaption", { class: "mute" }, "Real")),
+      h("figure", { style: "flex:1" }, h("img", { src: `/admin/api/study/${i.id}/result`, alt: "Result", loading: "lazy" }), h("figcaption", { class: "mute" }, "Result"))),
+    h("p", {}, pill(i.kept ? "kept" : "not kept", i.kept ? "succeeded" : "failed"), " ", i.comment || ""),
+    h("p", { class: "mute" }, `${i.app} · ${i.subject.slice(0, 10)}… · ${when(i.at)}${i.consent_version ? " · consent " + i.consent_version : ""}`),
+    h("p", { class: "bar" }, h("button", { class: "btn danger", onclick: async () => {
+      if (await ask("Delete this person's study photos?", "Deletes every study entry with this subject from the Mac mini.", "Delete", true))
+        api(`/study?app_name=${encodeURIComponent(i.app)}&subject=${encodeURIComponent(i.subject)}`, { method: "DELETE" }).then(loadStudy)
+          .catch(e => notice("Not deleted", h("p", {}, e.message)));
+    } }, "Delete person")))));
+  if (!r.items.length) $("study").append(h("p", { class: "mute" }, "None yet."));
 }
 async function loadAudit() {
   const r = await api("/audit");

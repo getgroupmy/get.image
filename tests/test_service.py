@@ -764,3 +764,42 @@ def test_image_jobs_pause_training(console, monkeypatch):
                 break
             time.sleep(0.05)
     assert runs == ["train", "image", "resume"] and face["status"] == "ready"
+
+
+def test_study_photos_need_consent_and_can_be_deleted(console):
+    subject = "s" * 40
+    def send(client, job_id, **fields):
+        data = {"job_id": job_id, "subject": subject, "consent": "true", "kept": "false", "comment": "too dark", **fields}
+        files = {"original": ("o.png", png(), "image/png"), "result": ("r.png", png(color="white"), "image/png")}
+        return client.post("/v1/study", headers=A, data=data, files=files)
+    with console_client() as client:
+        job = client.post("/v1/jobs", headers=A, data={"preset": "generate", "prompt": "x"}).json()
+        wait_done(client, f"/v1/jobs/{job['id']}")
+        assert send(client, job["id"], consent="").status_code == 400
+        assert send(client, job["id"], consent="false").status_code == 400
+        assert send(client, job["id"], subject="60123456789").status_code == 400  # not an opaque id
+        assert send(client, "nope").status_code == 404
+        assert client.post("/v1/study", headers=B, data={"job_id": job["id"], "subject": subject, "consent": "true", "kept": "true"},
+                           files={"original": ("o.png", png(), "image/png"), "result": ("r.png", png(), "image/png")}).status_code == 404
+        r = send(client, job["id"], consent_version="2026-12")
+        assert r.status_code == 201 and r.json()["delete_after_days"] == 90
+        sid = r.json()["id"]
+        assert (service.study_dir(sid) / "original.png").exists() and (service.study_dir(sid) / "result.png").exists()
+        # Only owners see study photos in the console.
+        add_user("ops", "admin")
+        login(client, "ops")
+        assert client.get("/admin/api/study").status_code == 403
+        login(client, "kabeer")
+        items = client.get("/admin/api/study").json()["items"]
+        assert [i["id"] for i in items] == [sid] and items[0]["comment"] == "too dark" and items[0]["consent_version"] == "2026-12"
+        assert client.get(f"/admin/api/study/{sid}/original").status_code == 200
+        # Another app cannot delete get.ride's entries; get.ride can.
+        assert client.request("DELETE", f"/v1/study?subject={subject}", headers=B).json() == {"deleted": 0}
+        assert client.request("DELETE", f"/v1/study?subject={subject}", headers=A).json() == {"deleted": 1}
+        assert not service.study_dir(sid).exists()
+        # Entries older than 90 days are purged.
+        sid = send(client, job["id"]).json()["id"]
+        with service.db() as c:
+            c.execute("UPDATE study SET created=?", (time.time() - 91 * 86400,))
+        service.purge_study()
+        assert not service.study_dir(sid).exists() and client.get("/admin/api/study").json()["count"] == 0
