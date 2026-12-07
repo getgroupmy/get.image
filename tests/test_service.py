@@ -32,12 +32,13 @@ def env(tmp_path, monkeypatch):
 
     def fake_model(cmd, cwd, **kw):
         calls.append(cmd)
-        if cmd[0] == "mflux-train":
-            config = json.loads(Path(cmd[2]).read_text())
+        if cmd[0] == "mflux-train":  # writes the last checkpoint of the run, fresh or resumed
+            config = json.loads((Path(cwd) / "train.json").read_text())
             out = Path(config["checkpoint"]["output_path"])
-            out.mkdir(parents=True)
-            with zipfile.ZipFile(out / "0000100_checkpoint.zip", "w") as z:
-                z.writestr("0000100_adapter.safetensors", b"lora")
+            out.mkdir(parents=True, exist_ok=True)
+            step = config["checkpoint"]["save_frequency"] * 20
+            with zipfile.ZipFile(out / f"{step:07d}_checkpoint.zip", "w") as z:
+                z.writestr(f"{step:07d}_adapter.safetensors", b"lora")
             return
         output = Path(cmd[cmd.index("--output") + 1])
         Image.new("RGB", (768, 992), "white").save(output)
@@ -567,10 +568,10 @@ def test_face_training_and_use(console, monkeypatch):
             time.sleep(0.05)
         assert face["status"] == "ready" and face["usable"], face
         _, calls = console
-        config = json.loads(Path(calls[-1][2]).read_text())
-        # 10 photos: ten checkpoints, the last one at the final step
+        config = service.training_config(fid, 10)[1]
+        # 10 photos: twenty checkpoints, the last one at the final step
         assert config["model"] == "flux2-klein-base-4b"
-        assert config["checkpoint"]["save_frequency"] * 10 == config["training_loop"]["num_epochs"] * 10
+        assert config["checkpoint"]["save_frequency"] * 20 == config["training_loop"]["num_epochs"] * 10
         assert not (service.face_dir(fid) / "train").exists()
         # A portrait from the trained face alone, no photo needed.
         r = client.post("/admin/api/try", headers=CHANGE, data={"preset": "face_portrait", "face": fid})
@@ -634,11 +635,52 @@ def test_callback_when_job_finishes(env, monkeypatch):
     assert kept is None
 
 
-def test_update_refused_while_a_face_trains(console, monkeypatch):
-    monkeypatch.setattr(service.system, "update", lambda: pytest.fail("must not update"))
+def test_training_resumes_after_a_restart(console, monkeypatch):
     with console_client() as client:
         login(client, "kabeer")
-        with service.db() as c:
-            c.execute("INSERT INTO faces (id, owner, name, token, status, created) VALUES ('f', 'console:kabeer', 'Me', 'zqx', 'training', 0)")
-        r = client.post("/admin/api/system/update", headers=CHANGE)
-        assert r.status_code == 409 and "face is training" in r.json()["detail"]
+        fid = client.post("/admin/api/faces", headers=CHANGE, data={"name": "Me"}).json()["id"]
+    # A run cut off half way: get.image stopped while it trained, leaving its config and a checkpoint.
+    total, config = service.training_config(fid, 10)
+    (service.face_dir(fid) / "train.json").write_text(json.dumps(config))
+    half = service.face_dir(fid) / "train" / f"{total // 2:07d}_checkpoint.zip"
+    half.parent.mkdir()
+    with zipfile.ZipFile(half, "w") as z:
+        z.writestr("x", b"")
+    with service.db() as c:
+        c.execute("UPDATE faces SET status='training', progress=0.5 WHERE id=?", (fid,))
+    with console_client() as client:  # starting again re-queues it and resumes
+        login(client, "kabeer")
+        for _ in range(200):
+            face = client.get("/admin/api/faces").json()["faces"][0]
+            if face["status"] == "ready":
+                break
+            time.sleep(0.05)
+        assert face["status"] == "ready" and face["usable"]
+    _, calls = console
+    assert calls[-1][:2] == ["mflux-train", "--resume"] and calls[-1][2] == str(half)
+    assert not (service.face_dir(fid) / "train").exists() and not (service.face_dir(fid) / "train.json").exists()
+
+
+def test_stopping_mid_training_keeps_checkpoints(console, monkeypatch):
+    started = threading.Event()
+    def slow_train(cmd, cwd, **kw):
+        config = json.loads((Path(cwd) / "train.json").read_text())
+        out = Path(config["checkpoint"]["output_path"])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / f"{config['checkpoint']['save_frequency']:07d}_checkpoint.zip").write_bytes(b"")
+        started.set()
+        service.STOP.wait(10)  # like a model run killed by a shutdown
+        raise RuntimeError("Model run interrupted")
+    monkeypatch.setattr(service, "run_model", slow_train)
+    monkeypatch.setattr(service.shutil, "which", lambda name: "/usr/bin/" + name)
+    with console_client() as client:
+        login(client, "kabeer")
+        fid = client.post("/admin/api/faces", headers=CHANGE, data={"name": "Me"}).json()["id"]
+        client.post(f"/admin/api/faces/{fid}/photos", headers=CHANGE,
+                    files=[("photos", (f"{i}.png", png(), "image/png")) for i in range(10)])
+        assert client.post(f"/admin/api/faces/{fid}/train", headers=CHANGE).status_code == 200
+        assert started.wait(10)
+        service.stop_work()  # what an update does before it restarts
+    assert service.latest_checkpoint(fid) is not None and (service.face_dir(fid) / "train.json").exists()
+    with service.db() as c:
+        assert c.execute("SELECT status FROM faces WHERE id=?", (fid,)).fetchone()[0] == "training"

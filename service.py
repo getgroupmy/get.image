@@ -70,6 +70,7 @@ STOP = threading.Event()
 KEYS = {}
 MAX_ACTIVE_JOBS = 10
 CURRENT = None  # the running model process, so shutdown can stop it
+WORKER = None  # the worker thread
 ACCESS = {}  # Cloudflare Access team domain and audience tag for the web page
 CONSOLE_PREFIX = "console:"  # owner prefix for jobs started from the console's Try it tab
 CONSOLE_HTML = Path(__file__).with_name("admin.html")
@@ -139,11 +140,9 @@ def initialize():
     for job_id in interrupted:
         shutil.rmtree(path_for(job_id), ignore_errors=True)
         send_callback(job_id)
+    # Training cut off by a restart or update goes back in the queue and resumes from its last checkpoint.
     with db() as c:
-        cut = [r["id"] for r in c.execute("SELECT id FROM faces WHERE status='training'")]
-        c.execute("UPDATE faces SET status='failed', error='Training was cut off by a restart' WHERE status='training'")
-    for face_id in cut:
-        shutil.rmtree(face_dir(face_id) / "train", ignore_errors=True)
+        c.execute("UPDATE faces SET status='queued', error=NULL WHERE status='training'")
 
 def add_columns(c, table, columns):
     have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
@@ -391,13 +390,13 @@ def claim_training():
         c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT * FROM faces WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
         if row:
-            c.execute("UPDATE faces SET status='training', progress=0, error=NULL WHERE id=?", (row["id"],))
+            c.execute("UPDATE faces SET status='training', error=NULL WHERE id=?", (row["id"],))
         return row
 
 def training_config(face_id, photos):
     """An mflux-train config for a LoRA on FLUX.2 Klein 4B (5 double and 20 single blocks)."""
     directory = face_dir(face_id)
-    epochs = 10 * max(1, -(-TRAIN_STEPS // (10 * photos)))  # a multiple of 10, so the 10th checkpoint is the last step
+    epochs = 20 * max(1, -(-TRAIN_STEPS // (20 * photos)))  # a multiple of 20, so the 20th checkpoint is the last step
     total = epochs * photos
     def target(path, end):
         return {"module_path": path, "blocks": {"start": 0, "end": end}, "rank": 16}
@@ -409,7 +408,7 @@ def training_config(face_id, photos):
         "quantize": 8, "low_ram": True, "gradient_checkpointing": True, "max_resolution": TRAIN_RESOLUTION,
         "training_loop": {"num_epochs": epochs, "batch_size": 1, "timestep_low": 0, "timestep_high": 40},
         "optimizer": {"name": "AdamW", "learning_rate": 1e-4},
-        "checkpoint": {"output_path": str(directory / "train"), "save_frequency": total // 10},
+        "checkpoint": {"output_path": str(directory / "train"), "save_frequency": total // 20},
         "lora_layers": {"targets": [target(f"transformer_blocks.{{block}}.{m}", 5) for m in double] + [
             target("single_transformer_blocks.{block}.attn.to_qkv_mlp_proj", 20),
             target("single_transformer_blocks.{block}.attn.to_out", 20)]},
@@ -420,26 +419,34 @@ def latest_checkpoint(face_id):
     return found[-1] if found else None
 
 def run_training(face):
+    """Train, or resume the face's last run from its newest checkpoint (after a restart or update)."""
     import zipfile
     face_id = face["id"]
     directory = face_dir(face_id)
-    shutil.rmtree(directory / "train", ignore_errors=True)
-    photos = len(face_photos(face_id))
-    total, config = training_config(face_id, photos)
-    (directory / "train.json").write_text(json.dumps(config, indent=1))
+    resume = latest_checkpoint(face_id) if (directory / "train.json").exists() else None
+    if resume is None:
+        shutil.rmtree(directory / "train", ignore_errors=True)
+        total, config = training_config(face_id, len(face_photos(face_id)))
+        (directory / "train.json").write_text(json.dumps(config, indent=1))
+        cmd = ["mflux-train", "--config", str(directory / "train.json")]
+    else:
+        total = json.loads((directory / "train.json").read_text())["checkpoint"]["save_frequency"] * 20
+        cmd = ["mflux-train", "--resume", str(resume)]
     def tick():
-        latest = latest_checkpoint(face_id)
-        if latest:
-            done = int(latest.name.split("_")[0])
+        found = sorted(directory.joinpath("train").rglob("*_checkpoint.zip"))
+        for old in found[:-2]:  # keep the newest two; the others only take disk space
+            old.unlink(missing_ok=True)
+        if found:
+            done = int(found[-1].name.split("_")[0])
             with db() as c:
                 c.execute("UPDATE faces SET progress=? WHERE id=?", (min(done / total, 0.99), face_id))
     TRAIN_CANCEL.clear()
+    finished = True
     try:
-        run_model(["mflux-train", "--config", str(directory / "train.json")], directory,
-                  timeout=TRAIN_HOURS * 3600, cancel=TRAIN_CANCEL, tick=tick, log=directory / "train.log")
+        run_model(cmd, directory, timeout=TRAIN_HOURS * 3600, cancel=TRAIN_CANCEL, tick=tick, log=directory / "train.log")
         latest = latest_checkpoint(face_id)
-        if latest is None:
-            raise RuntimeError("Training made no checkpoint")
+        if latest is None or int(latest.name.split("_")[0]) < total:
+            raise RuntimeError("Training stopped before the last step")
         with zipfile.ZipFile(latest) as z:
             name = next(n for n in z.namelist() if n.endswith("_adapter.safetensors"))
             with z.open(name) as src, open(directory / "lora.new", "wb") as dst:
@@ -447,15 +454,19 @@ def run_training(face):
         os.replace(directory / "lora.new", directory / "lora.safetensors")
         with db() as c:
             c.execute("UPDATE faces SET status='ready', progress=1, trained=?, error=NULL WHERE id=?", (time.time(), face_id))
-    except Exception as e:  # noqa: BLE001 - any failure is reported on the face
-        error = "Stopped" if TRAIN_CANCEL.is_set() else (
+    except Exception:  # noqa: BLE001 - any failure is reported on the face
+        if STOP.is_set() and not TRAIN_CANCEL.is_set():
+            finished = False  # get.image is shutting down: keep the checkpoints, the next start resumes
+            return
+        error = "Stopped" if TRAIN_CANCEL.is_set() else \
             "Training did not finish. The Mac may have run out of memory; see train.log on the Mac mini."
-            if not isinstance(e, StopIteration) else "Training made no add-on")
         with db() as c:
             c.execute("UPDATE faces SET status='failed', error=? WHERE id=?", (error, face_id))
     finally:
-        shutil.rmtree(directory / "train", ignore_errors=True)
         (directory / "lora.new").unlink(missing_ok=True)
+        if finished:
+            shutil.rmtree(directory / "train", ignore_errors=True)
+            (directory / "train.json").unlink(missing_ok=True)
 
 # --- callbacks: tell the app when its job has finished -------------------------------
 
@@ -541,15 +552,21 @@ def worker():
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    global WORKER
     STOP.clear()
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
+    WORKER = threading.Thread(target=worker, daemon=True)
+    WORKER.start()
     yield
+    stop_work()
+
+def stop_work():
+    """Stop the worker and any model run (training keeps its checkpoints and resumes on the next start)."""
     STOP.set()
     proc = CURRENT
     if proc is not None and proc.poll() is None:
         proc.kill()
-    thread.join(timeout=10)
+    if WORKER is not None:
+        WORKER.join(timeout=20)
 
 app = FastAPI(title="GET.IMAGE", version="0.1.0", lifespan=lifespan)
 
@@ -964,7 +981,7 @@ def add_face_photo(face_id, token, source, caption):
 @admin.post("/api/faces/{face_id}/photos", dependencies=changes)
 def console_face_photos(face_id: str, photos: list[UploadFile] = File(...), user: dict = Depends(need("try.use"))):
     face = owned_face(face_id, user)
-    if face["status"] == "training":
+    if face["status"] in ("queued", "training"):
         raise HTTPException(409, "Wait for training to finish")
     added = 0
     try:
@@ -980,7 +997,7 @@ def console_face_photos(face_id: str, photos: list[UploadFile] = File(...), user
 def console_face_from_result(face_id: str, job_id: str = Form(...), user: dict = Depends(need("try.use"))):
     """Add one of your results to the face's photos, so the next training learns the look you picked."""
     face = owned_face(face_id, user)
-    if face["status"] == "training":
+    if face["status"] in ("queued", "training"):
         raise HTTPException(409, "Wait for training to finish")
     job = get_owned(job_id, try_owner(user))
     if job["status"] != "succeeded":
@@ -1000,7 +1017,7 @@ def console_face_photo(face_id: str, photo: str, user: dict = Depends(need("try.
 @admin.delete("/api/faces/{face_id}/photos/{photo}", status_code=204, dependencies=changes)
 def console_face_photo_delete(face_id: str, photo: str, user: dict = Depends(need("try.use"))):
     face = owned_face(face_id, user)
-    if face["status"] == "training":
+    if face["status"] in ("queued", "training"):
         raise HTTPException(409, "Wait for training to finish")
     if photo not in face_photos(face_id):
         raise HTTPException(404, "Photo not found")
@@ -1016,6 +1033,8 @@ def console_face_train(face_id: str, request: Request, user: dict = Depends(need
         raise HTTPException(400, f"Add at least {MIN_FACE_PHOTOS} photos first")
     if not shutil.which("mflux-train"):
         raise HTTPException(503, "mflux-train is not installed on this Mac")
+    shutil.rmtree(face_dir(face_id) / "train", ignore_errors=True)  # a new run, not a resume
+    (face_dir(face_id) / "train.json").unlink(missing_ok=True)
     with db() as c:
         c.execute("UPDATE faces SET status='queued', progress=0, error=NULL WHERE id=?", (face_id,))
     audit("face.training_started", f"{face_id[:8]} {face['name']}", user["username"], request)
@@ -1029,6 +1048,8 @@ def console_face_stop(face_id: str, user: dict = Depends(need("try.use"))):
     elif face["status"] == "queued":
         with db() as c:
             c.execute("UPDATE faces SET status='failed', error='Stopped' WHERE id=? AND status='queued'", (face_id,))
+        shutil.rmtree(face_dir(face_id) / "train", ignore_errors=True)
+        (face_dir(face_id) / "train.json").unlink(missing_ok=True)
     return face_info(owned_face(face_id, user))
 
 @admin.delete("/api/faces/{face_id}", status_code=204, dependencies=changes)
@@ -1124,8 +1145,6 @@ def console_update(request: Request, user: dict = Depends(need("system.update"))
     with db() as c:
         if c.execute("SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]:
             raise HTTPException(409, "An image is being made right now; try again when it has finished")
-        if c.execute("SELECT COUNT(*) FROM faces WHERE status='training'").fetchone()[0]:
-            raise HTTPException(409, "A face is training; updating now would restart get.image and lose it. Try again when it has finished")
     try:
         result = system.update()
     except system.UpdateError as exc:
@@ -1135,7 +1154,7 @@ def console_update(request: Request, user: dict = Depends(need("system.update"))
     system.record({"status": "updated", "how": "console", "by": user["username"], "from": result["from"],
                    "to": result["to"], "changes": result["applied"]})
     audit("system.updated", f"{result['from']} -> {result['to']}", user["username"], request)
-    system.restart_soon()
+    system.restart_soon(before=stop_work)
     return result
 
 app.include_router(admin)

@@ -164,9 +164,17 @@ def update() -> dict:
         _lock.release()
 
 
-def restart_soon(delay: float = 1.0) -> None:
-    """Replace this process with a fresh one, same command line, after the response has gone out."""
+def restart_soon(delay: float = 1.0, before=None) -> None:
+    """Replace this process with a fresh one, same command line, after the response has gone out.
+
+    before: called first to stop running work. exec keeps child processes alive, so a model run must be
+    stopped here or it would carry on next to the restarted service."""
     def go() -> None:
         time.sleep(delay)
+        if before is not None:
+            try:
+                before()
+            except Exception:  # noqa: BLE001 - restart anyway
+                pass
         os.execv(sys.executable, [sys.executable, *sys.argv])
     threading.Thread(target=go, daemon=True).start()
