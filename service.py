@@ -34,7 +34,7 @@ PRESETS = {
     # exaggerate them, so the rest is left to "exactly as in the photo". Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
         "Make this a studio headshot of the same person: facing the camera straight on, eyes open and looking into "
-        "the lens, neutral expression, plain white background, soft even front lighting, black collared shirt. "
+        "the lens, neutral expression, plain white background, soft even front lighting, neat dark clothing. "
         "Keep the face, hair and beard exactly as in the photo."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
@@ -58,7 +58,7 @@ TRAIN_HOURS = float(os.environ.get("GET_IMAGE_TRAIN_HOURS", "14"))
 LORA_SCALE = os.environ.get("GET_IMAGE_LORA_SCALE", "1.0")
 MIN_FACE_PHOTOS, MAX_FACE_PHOTOS = 10, 60
 FACE_PORTRAIT = ("Studio headshot photo of {token}: facing the camera straight on, eyes open and looking into the lens, "
-                 "neutral expression, plain white background, soft even front lighting, black collared shirt.")
+                 "neutral expression, plain white background, soft even front lighting, neat dark clothing.")
 TRAIN_CANCEL = threading.Event()
 # Hosts get.image may call back when a job finishes. A leading dot allows any subdomain. Callbacks go only to
 # these hosts over HTTPS, so a leaked app key cannot make the Mac mini call into the home network.
