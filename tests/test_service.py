@@ -700,10 +700,11 @@ def test_portrait_redo_with_reference_and_comment(env):
         wait_done(client, f"/v1/jobs/{r.json()['id']}")
     cmd = calls[-1]
     prompt = next(a for a in cmd if a.startswith("--prompt="))
-    assert service.PRESETS["professional_portrait"] in prompt and "Image 2" in prompt
+    assert service.PRESETS["professional_portrait"] in prompt and "image 2" not in prompt.lower()
     assert '"lighter shirt please"' in prompt and prompt.endswith("Do not change any facial features.")
+    # The earlier portrait is not given to the model: it would copy that face instead of the real one.
     paths = cmd[cmd.index("--image-paths") + 1:]
-    assert [p.rsplit("/", 1)[-1] for p in paths] == ["input.png", "ref.png"]
+    assert [p.rsplit("/", 1)[-1] for p in paths] == ["input.png"]
 
 
 def test_feedback_after_the_job_is_deleted(console):

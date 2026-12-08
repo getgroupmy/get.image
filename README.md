@@ -86,7 +86,7 @@ curl -X POST https://image.getcdn.link/v1/jobs \
 
 ### Redo a portrait with a comment
 
-To redo a portrait, send `preset=professional_portrait` with the real photo as `image`, the current portrait as `reference` (optional, keeps its look) and the person's own request as `comment` (optional, up to 200 characters, one line, e.g. "lighter shirt"). get.image writes the instruction: take the face only from `image`, copy clothing, lighting and framing from `reference`, apply the comment, and do not change facial features. Apps should not write their own model instructions; improvements to this wording then reach every app. `reference` also works with `custom_edit`, where `prompt` is the whole instruction. Limits on how often a person may redo are the app's to enforce.
+To redo a portrait, send `preset=professional_portrait` with the real photo as `image` and, optionally, the person's own request as `comment` (up to 200 characters, one line, e.g. "lighter shirt"). get.image writes the instruction: apply the comment and do not change facial features. Do not send the earlier AI portrait: a `reference` sent with `professional_portrait` is accepted but ignored, because the model copied the face from it, so a wrong result kept coming back. Apps should not write their own model instructions; improvements to this wording then reach every app. `reference` still works with `custom_edit`, where `prompt` is the whole instruction. Limits on how often a person may redo are the app's to enforce.
 
 ### Feedback
 

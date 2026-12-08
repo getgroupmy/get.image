@@ -65,10 +65,9 @@ TRAIN_CANCEL = threading.Event()
 # these hosts over HTTPS, so a leaked app key cannot make the Mac mini call into the home network.
 CALLBACK_HOSTS = [h.strip().lower() for h in os.environ.get("GET_IMAGE_CALLBACK_HOSTS", ".supabase.co").split(",") if h.strip()]
 CALLBACK_DELAYS = (0, 10, 60, 300)  # seconds before each try
-# A portrait can be redone with the current one as image 2 and a short comment from the person ("lighter shirt").
-# get.image writes the instruction, so improving the wording here improves every app at once.
-REFERENCE_LOOK = (" Image 2 is an earlier portrait of the same person: copy its clothing, lighting and framing, "
-                  "but take the face only from image 1.")
+# A portrait can be redone with a short comment from the person ("lighter shirt"). get.image writes the
+# instruction, so improving the wording here improves every app at once. A second image sent with a portrait
+# is accepted but not given to the model: it copied the face from it, so a wrong earlier result kept coming back.
 KEEP_FACE = " Do not change any facial features."
 MAX_COMMENT = 200
 FEEDBACK_DAYS = 180  # feedback is text only and is deleted after this
@@ -704,9 +703,8 @@ def create_job(application, preset, prompt, image, reference=None, model=None, f
         raise HTTPException(400, "A comment works only with professional_portrait; use prompt for your own edits")
     if preset in PRESETS:
         prompt = PRESETS[preset]
-        if preset == "professional_portrait" and (reference is not None or comment):
-            prompt += (REFERENCE_LOOK if reference is not None else "") + \
-                (f' The person asked for this change, which comes before anything above: "{comment}".' if comment else "") + KEEP_FACE
+        if preset == "professional_portrait" and comment:
+            prompt += f' The person asked for this change, which comes before anything above: "{comment}".' + KEEP_FACE
     elif preset == "face_portrait":
         prompt = ""
     elif not prompt.strip():
@@ -725,7 +723,7 @@ def create_job(application, preset, prompt, image, reference=None, model=None, f
     try:
         if image is not None:
             save_upload(image, directory / "input.png")
-        if reference is not None:
+        if reference is not None and preset != "professional_portrait":  # see KEEP_FACE above
             save_upload(reference, directory / "ref.png")
         with db() as c:
             c.execute("BEGIN IMMEDIATE")
