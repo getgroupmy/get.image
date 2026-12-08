@@ -30,12 +30,13 @@ ROOT = Path(os.environ.get("GET_IMAGE_DATA", str(Path.home() / ".get-image"))).e
 MAX_BYTES = 10 * 1024 * 1024
 Image.MAX_IMAGE_PIXELS = 20_000_000
 PRESETS = {
-    # Name only what changes. Describing features to keep (for example "grey hairs") makes this model
-    # exaggerate them, so the rest is left to "exactly as in the photo". Override with GET_IMAGE_PORTRAIT_PROMPT.
+    # Name only what changes. Describing features to keep (for example "grey hairs" or "beard") makes this model
+    # exaggerate or add them, even to people who have none, so the rest is left to "exactly as in the photo". Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
         "Make this a studio headshot of the same person: facing the camera straight on, eyes open and looking into "
         "the lens, neutral expression, plain white background, soft even front lighting, neat dark clothing. "
-        "Keep the face, hair and beard exactly as in the photo."),
+        "Keep the person's face, age, skin tone and hair exactly as in the photo; add nothing to the face that is "
+        "not in the photo."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
 # Model settings; change them in ~/.config/get-image/env on the Mac mini. 8-bit keeps more of the
