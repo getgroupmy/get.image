@@ -804,3 +804,24 @@ def test_study_photos_need_consent_and_can_be_deleted(console):
             c.execute("UPDATE study SET created=?", (time.time() - 91 * 86400,))
         service.purge_study()
         assert not service.study_dir(sid).exists() and client.get("/admin/api/study").json()["count"] == 0
+
+
+def test_passport_frame(monkeypatch):
+    blank = Image.new("RGB", (600, 800), "grey")
+    assert service.passport_frame(blank) is None  # no face: the photo is used as it is
+    # A face near the top-left corner: the crop is 7:9 at the portrait size, and white fills what lies outside.
+    monkeypatch.setattr(service, "find_face", lambda rgb: (60.0, 50.0, 100.0))
+    out = service.passport_frame(blank)
+    assert out.size == service.PORTRAIT_SIZE
+    assert out.getpixel((2, 2)) == (255, 255, 255) and out.getpixel((out.width // 2, out.height - 5)) == (128, 128, 128)
+    assert service.FACE_MODEL.exists()
+
+
+def test_portrait_input_is_framed(env, monkeypatch):
+    seen = []
+    monkeypatch.setattr(service, "passport_frame", lambda im: seen.append(im.size) or Image.new("RGB", service.PORTRAIT_SIZE, "white"))
+    with TestClient(service.app) as client:
+        job = client.post("/v1/jobs", headers=A, data={"preset": "professional_portrait"},
+                          files={"image": ("a.png", png((300, 500)), "image/png")}).json()
+        assert wait_done(client, f"/v1/jobs/{job['id']}")["status"] == "succeeded"
+    assert seen == [(300, 500)]

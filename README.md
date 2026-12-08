@@ -86,6 +86,8 @@ curl -X POST https://image.getcdn.link/v1/jobs \
 
 ### Redo a portrait with a comment
 
+Portraits are cropped to passport framing first (head and shoulders, 7:9, eyes about 40% from the top), using the real photo's pixels: OpenCV's YuNet detector (in `models/`) finds the face. If no face is found, the photo is used as sent. The model then only replaces the background with white and the clothes with neat dark clothing; it is not asked to change pose or expression, because that made it redraw the face as someone else.
+
 To redo a portrait, send `preset=professional_portrait` with the real photo as `image` and, optionally, the person's own request as `comment` (up to 200 characters, one line, e.g. "lighter shirt"). get.image writes the instruction: apply the comment and do not change facial features. Do not send the earlier AI portrait: a `reference` sent with `professional_portrait` is accepted but ignored, because the model copied the face from it, so a wrong result kept coming back. Apps should not write their own model instructions; improvements to this wording then reach every app. `reference` still works with `custom_edit`, where `prompt` is the whole instruction. Limits on how often a person may redo are the app's to enforce.
 
 ### Feedback
