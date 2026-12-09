@@ -839,17 +839,18 @@ def test_portrait_input_is_framed(env, monkeypatch):
 
 
 def test_keep_face_puts_the_real_features_back(monkeypatch):
-    before, after = Image.new("RGB", (400, 500), (200, 60, 60)), Image.new("RGB", (400, 500), (60, 60, 200))
+    before, after = Image.new("RGB", (400, 500), (150, 110, 90)), Image.new("RGB", (400, 500), (190, 150, 130))
+    before.paste((20, 20, 20), (195, 235, 206, 246))  # a real feature (say a mole) the model left out
     monkeypatch.setattr(service, "face_points", lambda rgb: None)
     assert service.keep_face(before, after) is after  # no face found: the model's result as it is
     pts = __import__("numpy").array([[160, 200], [240, 200], [200, 240], [170, 290], [230, 290]], dtype="float32")
     monkeypatch.setattr(service, "face_points", lambda rgb: pts)
     out = service.keep_face(before, after)
-    middle, corner = out.getpixel((200, 240)), out.getpixel((10, 10))
-    assert middle[0] > middle[2] + 80  # the real face in the middle
-    assert corner[2] > corner[0] + 80  # the model's result elsewhere
+    assert sum(out.getpixel((200, 240))) < 250  # the real feature is back
+    assert all(abs(x - y) <= 6 for x, y in zip(out.getpixel((200, 280)), (190, 150, 130)))  # in the model's light
+    assert out.getpixel((10, 10)) == (190, 150, 130)  # the model's result elsewhere
     moved = pts + [0, 60]  # the model moved the face too far to line up: its result as it is
-    monkeypatch.setattr(service, "face_points", lambda rgb: pts if rgb[0, 0, 0] == 200 else moved * [1, 1.4])
+    monkeypatch.setattr(service, "face_points", lambda rgb: pts if rgb[0, 0, 0] == 150 else moved * [1, 1.4])
     assert service.keep_face(before, after) is after
 
 

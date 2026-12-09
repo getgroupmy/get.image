@@ -37,10 +37,10 @@ PRESETS = {
     # The photo is cropped to passport framing first (passport_frame), without the model, and afterwards the real
     # eyes, brows, nose and mouth are put back over the model's (keep_face). Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
-        "Replace the background with plain white and the clothes with neat dark clothing. "
-        "Remove anything covering the face or head, such as a hand, cap, hat, sunglasses or mask, showing the "
-        "whole face, forehead and hair. Remove other distractions: hair strands across the face, earphones, "
-        "jewellery, objects and other people. "
+        "Take the hand away from the face and out of the picture, and remove any cap, hat, sunglasses, mask, "
+        "earphones, jewellery and hair across the face, showing the whole face, cheeks, jaw and forehead. "
+        "Make it a studio passport photo: plain white background, soft even front lighting with no shadows on "
+        "the face, neat dark clothing. "
         "Do not change the face, head position, expression, age or hair."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
@@ -410,7 +410,7 @@ COVER_DIFF = 45  # mean grey difference (0-255) above which a covering was taken
 
 def keep_face(before, after):
     """Put the real eyes, brows, nose and mouth from the photo the model was given back over the model's result,
-    lined up on the face points and blended at a soft edge. The model can then
+    lined up on the face points and blended at a soft edge, in the model's light. The model can then
     change the hand, clothes and background without changing who the person is. The result as it is when either
     face is not found or the two do not line up."""
     import cv2
@@ -446,14 +446,22 @@ def keep_face(before, after):
     if not mask.any():
         return after
     mask = cv2.GaussianBlur(mask, (0, 0), 0.12 * d)[..., None]
-    return Image.fromarray((warped * mask + dst * (1 - mask)).astype(np.uint8))
+    # The real features in the model's light: take the fine detail (shapes, eyes, brows, lips, skin) from the
+    # photo and the smooth light and colour from the result, so the model's even studio light replaces the
+    # photo's shadows without the features changing.
+    lin = lambda rgb: (rgb.astype(np.float32) / 255) ** 2.2
+    light = lambda x: cv2.GaussianBlur(x, (0, 0), 0.08 * d) + 1e-3
+    w, t = lin(warped), lin(dst)
+    relit = np.clip(w * light(t) / light(w), 0, 1)
+    out = relit * mask + t * (1 - mask)
+    return Image.fromarray((out ** (1 / 2.2) * 255).round().astype(np.uint8))
 
-SHADOW_LIFT = float(os.environ.get("GET_IMAGE_SHADOW_LIFT", "0.8"))  # 0 leaves shadows, 1 evens them out fully
+SHADOW_LIFT = float(os.environ.get("GET_IMAGE_SHADOW_LIFT", "1.0"))  # 0 leaves shadows, 1 evens them out
 
 def lift_shadows(im):
-    """Even out shadows on the face with real pixels: estimate the light falling on the face (a heavy blur of its
-    lightness), and brighten only where that light is weaker than on the well-lit skin. Fine detail (eyes, brows,
-    lips, skin) is kept as it is, because only the smooth light is changed."""
+    """Even out what shadow is left on the face with real pixels: estimate the light falling on the face (its
+    brightness with small dark details such as eyes and brows closed over, then blurred) and brighten each colour
+    by the same factor where that light is weaker than on the well-lit skin. Detail and skin colour are kept."""
     import cv2
     import numpy as np
     rgb = np.asarray(im.convert("RGB"))
@@ -467,14 +475,16 @@ def lift_shadows(im):
     angle = float(np.degrees(np.arctan2(pts[1, 1] - pts[0, 1], pts[1, 0] - pts[0, 0])))
     cv2.ellipse(mask, (round(float(eyes[0] + mouth[0]) / 2), round(float(top + bottom) / 2)),
                 (round(1.15 * d), round(float(bottom - top) / 2)), angle, 0, 360, 1.0, -1)
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    light = lab[..., 0].astype(np.float32)
-    light_blur = cv2.GaussianBlur(light, (0, 0), 0.3 * d)
-    lit = float(np.percentile(light_blur[mask > 0], 85))  # the well-lit skin
-    lift = np.clip(lit - light_blur, 0, 80) * SHADOW_LIFT
-    soft = cv2.GaussianBlur(mask, (0, 0), 0.2 * d)
-    lab[..., 0] = np.clip(light + lift * soft, 0, 255).astype(np.uint8)
-    return Image.fromarray(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB))
+    lin = (rgb.astype(np.float32) / 255) ** 2.2
+    lum = lin @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    size = max(3, int(0.25 * d) | 1)
+    lum_light = cv2.morphologyEx(lum, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    lum_light = cv2.GaussianBlur(lum_light, (0, 0), 0.06 * d)
+    lit = float(np.percentile(lum_light[mask > 0], 80))  # the well-lit skin
+    gain = np.clip(lit / np.maximum(lum_light, 1e-4), 1, 4)
+    gain = 1 + (gain - 1) * cv2.GaussianBlur(mask, (0, 0), 0.15 * d) * SHADOW_LIFT
+    out = np.clip(lin * gain[..., None], 0, 1) ** (1 / 2.2)
+    return Image.fromarray((out * 255).round().astype(np.uint8))
 
 def run_job(row):
     directory = path_for(row["id"])
