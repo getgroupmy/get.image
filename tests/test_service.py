@@ -810,11 +810,22 @@ def test_passport_frame(monkeypatch):
     blank = Image.new("RGB", (600, 800), "grey")
     assert service.passport_frame(blank) is None  # no face: the photo is used as it is
     # A face near the top-left corner: the crop is 7:9 at the portrait size, and white fills what lies outside.
-    monkeypatch.setattr(service, "find_face", lambda rgb: (60.0, 50.0, 100.0))
+    monkeypatch.setattr(service, "find_face", lambda rgb: (60.0, 50.0, 100.0, 0.0))
     out = service.passport_frame(blank)
     assert out.size == service.PORTRAIT_SIZE
     assert out.getpixel((2, 2)) == (255, 255, 255) and out.getpixel((out.width // 2, out.height - 5)) == (128, 128, 128)
     assert service.FACE_MODEL.exists()
+    # A tilted head: the photo is turned about the eyes so they come out level.
+    half = Image.new("RGB", (800, 800), "black")
+    half.paste((200, 200, 200), (0, 400, 800, 800))  # the lower half light: its edge runs through the eyes
+    tilted = half.rotate(-15, center=(400, 400), fillcolor="black")  # the edge now slopes 15 degrees down to the right
+    monkeypatch.setattr(service, "find_face", lambda rgb: (400.0, 400.0, 200.0, 15.0))
+    out = service.passport_frame(tilted)
+    row = round(out.height * 0.40) + 20  # just below the eyes
+    assert out.getpixel((40, row)) == out.getpixel((out.width - 40, row))  # level again: the same on both sides
+    monkeypatch.setattr(service, "find_face", lambda rgb: (400.0, 400.0, 200.0, 0.0))
+    out = service.passport_frame(tilted)
+    assert out.getpixel((40, row)) != out.getpixel((out.width - 40, row))  # left tilted when the tilt is not found
 
 
 def test_portrait_input_is_framed(env, monkeypatch):

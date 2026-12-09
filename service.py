@@ -1,6 +1,7 @@
 """Single-process GET.IMAGE MVP. Native macOS MFLUX inference."""
 import io
 import json
+import math
 import os
 import secrets
 import shutil
@@ -337,7 +338,8 @@ def job_prompt(row, model, face):
 FACE_MODEL = Path(__file__).with_name("models") / "face_detection_yunet_2023mar.onnx"  # OpenCV Zoo YuNet, MIT
 
 def find_face(rgb):
-    """(eye centre x, eye centre y, face box height) of the largest face, or None. YuNet, then a Haar fallback."""
+    """(eye centre x, eye centre y, face box height, head tilt in degrees) of the largest face, or None.
+    YuNet, then a Haar fallback (which gives no tilt)."""
     import cv2
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     if FACE_MODEL.exists():
@@ -345,31 +347,35 @@ def find_face(rgb):
         _, faces = detector.detect(bgr)
         if faces is not None and len(faces):
             f = max(faces, key=lambda f: f[2] * f[3])
-            return (f[4] + f[6]) / 2, (f[5] + f[7]) / 2, f[3]
+            (lx, ly), (rx, ry) = sorted([(f[4], f[5]), (f[6], f[7])])  # eyes, left to right in the image
+            return (lx + rx) / 2, (ly + ry) / 2, f[3], math.degrees(math.atan2(ry - ly, rx - lx))
     gray = cv2.equalizeHist(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
     found = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml").detectMultiScale(
         gray, scaleFactor=1.05, minNeighbors=4, minSize=(max(24, min(gray.shape) // 12),) * 2)
     if len(found) == 0:
         return None
     x, y, w, h = max(found, key=lambda f: f[2] * f[3])
-    return x + w / 2, y + 0.42 * h, 1.1 * h  # Haar boxes are tighter and their eyes sit about 42% down
+    return x + w / 2, y + 0.42 * h, 1.1 * h, 0.0  # Haar boxes are tighter and their eyes sit about 42% down
 
 def passport_frame(im):
-    """Crop a photo to passport framing around its largest face: head and shoulders, eyes about 42% from the
-    top, 7:9. Real pixels only; white fills any part outside the photo. None when no face is found."""
+    """Crop a photo to passport framing around its largest face: eyes level, head and shoulders, eyes about 40%
+    from the top, 7:9. Real pixels only; white fills any part outside the photo. None when no face is found."""
     import numpy as np
     rgb = np.asarray(im.convert("RGB"))
     face = find_face(rgb)
     if face is None:
         return None
-    eye_x, eye_y, face_h = face
+    eye_x, eye_y, face_h, tilt = face
+    im = im.convert("RGB")
+    if 1 <= abs(tilt) <= 30:  # level the eyes by turning the whole photo about them; the face itself is not redrawn
+        im = im.rotate(tilt, resample=Image.Resampling.BICUBIC, center=(eye_x, eye_y), fillcolor="white")
     height = face_h / 0.40  # the face (brows to chin) about 40% of the height: head and shoulders
     width = height * PORTRAIT_SIZE[0] / PORTRAIT_SIZE[1]
     top = eye_y - 0.40 * height
     left = eye_x - width / 2
     box = tuple(round(float(v)) for v in (left, top, left + width, top + height))
     out = Image.new("RGB", (box[2] - box[0], box[3] - box[1]), "white")
-    out.paste(im.convert("RGB").crop((max(box[0], 0), max(box[1], 0), min(box[2], im.width), min(box[3], im.height))),
+    out.paste(im.crop((max(box[0], 0), max(box[1], 0), min(box[2], im.width), min(box[3], im.height))),
               (max(-box[0], 0), max(-box[1], 0)))
     return out.resize(PORTRAIT_SIZE, Image.Resampling.LANCZOS)
 
