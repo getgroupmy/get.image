@@ -862,3 +862,17 @@ def test_keep_face_does_not_put_a_cover_back(monkeypatch):
     after = Image.new("RGB", (400, 500), (150, 120, 100))  # the model took them off
     out = service.keep_face(before, after)
     assert sum(out.getpixel((160, 200))) > 200  # the eyes are the model's, not the dark glasses
+
+
+def test_lift_shadows_brightens_the_shaded_side_only(monkeypatch):
+    import numpy as np
+    pts = np.array([[160, 200], [240, 200], [200, 240], [170, 290], [230, 290]], dtype="float32")
+    im = Image.new("RGB", (400, 500), (200, 160, 130))
+    im.paste((90, 70, 60), (0, 0, 200, 500))  # the left half in shadow
+    monkeypatch.setattr(service, "face_points", lambda rgb: None)
+    assert service.lift_shadows(im) is im  # no face: as it is
+    monkeypatch.setattr(service, "face_points", lambda rgb: pts)
+    out = service.lift_shadows(im)
+    assert sum(out.getpixel((150, 250))) > sum(im.getpixel((150, 250))) + 60  # shaded cheek lifted
+    assert out.getpixel((10, 480)) == im.getpixel((10, 480))  # outside the face: unchanged
+    assert abs(sum(out.getpixel((260, 250))) - sum(im.getpixel((260, 250)))) <= 6  # lit cheek: about the same

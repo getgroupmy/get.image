@@ -39,7 +39,8 @@ PRESETS = {
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
         "Replace the background with plain white and the clothes with neat dark clothing. "
         "Remove anything covering the face or head, such as a hand, cap, hat, sunglasses or mask, showing the "
-        "whole face, forehead and hair. "
+        "whole face, forehead and hair. Remove other distractions: hair strands across the face, earphones, "
+        "jewellery, objects and other people. "
         "Do not change the face, head position, expression, age or hair."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
@@ -405,7 +406,7 @@ COVER_DIFF = 45  # mean grey difference (0-255) above which a covering was taken
 
 def keep_face(before, after):
     """Put the real eyes, brows, nose and mouth from the photo the model was given back over the model's result,
-    lined up on the face points and blended at a soft edge, and lift dark shadows a little. The model can then
+    lined up on the face points and blended at a soft edge. The model can then
     change the hand, clothes and background without changing who the person is. The result as it is when either
     face is not found or the two do not line up."""
     import cv2
@@ -441,11 +442,34 @@ def keep_face(before, after):
     if not mask.any():
         return after
     mask = cv2.GaussianBlur(mask, (0, 0), 0.12 * d)[..., None]
-    out = (warped * mask + dst * (1 - mask)).astype(np.uint8)
-    # Clearer face: open up dark shadows with local contrast on lightness only, half strength. Real pixels; no redraw.
-    lab = cv2.cvtColor(out, cv2.COLOR_RGB2LAB)
-    lifted = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(lab[..., 0])
-    lab[..., 0] = ((lab[..., 0].astype(np.uint16) + lifted) // 2).astype(np.uint8)
+    return Image.fromarray((warped * mask + dst * (1 - mask)).astype(np.uint8))
+
+SHADOW_LIFT = float(os.environ.get("GET_IMAGE_SHADOW_LIFT", "0.8"))  # 0 leaves shadows, 1 evens them out fully
+
+def lift_shadows(im):
+    """Even out shadows on the face with real pixels: estimate the light falling on the face (a heavy blur of its
+    lightness), and brighten only where that light is weaker than on the well-lit skin. Fine detail (eyes, brows,
+    lips, skin) is kept as it is, because only the smooth light is changed."""
+    import cv2
+    import numpy as np
+    rgb = np.asarray(im.convert("RGB"))
+    pts = face_points(rgb)
+    if pts is None or SHADOW_LIFT <= 0:
+        return im
+    d = float(np.linalg.norm(pts[1] - pts[0]))
+    eyes, mouth = pts[:2].mean(axis=0), pts[3:].mean(axis=0)
+    top, bottom = eyes[1] - 0.9 * d, mouth[1] + 0.8 * d  # forehead to chin
+    mask = np.zeros(rgb.shape[:2], np.float32)
+    angle = float(np.degrees(np.arctan2(pts[1, 1] - pts[0, 1], pts[1, 0] - pts[0, 0])))
+    cv2.ellipse(mask, (round(float(eyes[0] + mouth[0]) / 2), round(float(top + bottom) / 2)),
+                (round(1.15 * d), round(float(bottom - top) / 2)), angle, 0, 360, 1.0, -1)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    light = lab[..., 0].astype(np.float32)
+    light_blur = cv2.GaussianBlur(light, (0, 0), 0.3 * d)
+    lit = float(np.percentile(light_blur[mask > 0], 85))  # the well-lit skin
+    lift = np.clip(lit - light_blur, 0, 80) * SHADOW_LIFT
+    soft = cv2.GaussianBlur(mask, (0, 0), 0.2 * d)
+    lab[..., 0] = np.clip(light + lift * soft, 0, 255).astype(np.uint8)
     return Image.fromarray(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB))
 
 def run_job(row):
@@ -485,6 +509,7 @@ def run_job(row):
         if row["preset"] == "professional_portrait":
             with Image.open(directory / "input.png") as before:
                 out = keep_face(ImageOps.fit(before.convert("RGB"), PORTRAIT_SIZE, method=Image.Resampling.LANCZOS), out)
+            out = lift_shadows(out)
         out.save(directory / "output.png", format="PNG")
     # Discard the raw model output and original upload after processing.
     (directory / "raw.png").unlink(missing_ok=True)
