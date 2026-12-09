@@ -839,7 +839,7 @@ def test_portrait_input_is_framed(env, monkeypatch):
 
 
 def test_keep_face_puts_the_real_features_back(monkeypatch):
-    before, after = Image.new("RGB", (400, 500), (150, 110, 90)), Image.new("RGB", (400, 500), (190, 150, 130))
+    before, after = Image.new("RGB", (400, 500), (170, 130, 110)), Image.new("RGB", (400, 500), (190, 150, 130))
     before.paste((20, 20, 20), (195, 235, 206, 246))  # a real feature (say a mole) the model left out
     monkeypatch.setattr(service, "face_points", lambda rgb: None)
     assert service.keep_face(before, after) is after  # no face found: the model's result as it is
@@ -850,7 +850,7 @@ def test_keep_face_puts_the_real_features_back(monkeypatch):
     assert all(abs(x - y) <= 6 for x, y in zip(out.getpixel((200, 280)), (190, 150, 130)))  # in the model's light
     assert out.getpixel((10, 10)) == (190, 150, 130)  # the model's result elsewhere
     moved = pts + [0, 60]  # the model moved the face too far to line up: its result as it is
-    monkeypatch.setattr(service, "face_points", lambda rgb: pts if rgb[0, 0, 0] == 150 else moved * [1, 1.4])
+    monkeypatch.setattr(service, "face_points", lambda rgb: pts if rgb[0, 0, 0] == 170 else moved * [1, 1.4])
     assert service.keep_face(before, after) is after
 
 
@@ -874,6 +874,6 @@ def test_lift_shadows_brightens_the_shaded_side_only(monkeypatch):
     assert service.lift_shadows(im) is im  # no face: as it is
     monkeypatch.setattr(service, "face_points", lambda rgb: pts)
     out = service.lift_shadows(im)
-    assert sum(out.getpixel((150, 250))) > sum(im.getpixel((150, 250))) + 60  # shaded cheek lifted
+    assert sum(out.getpixel((150, 250))) > sum(im.getpixel((150, 250))) + 30  # shaded cheek lifted, gently
     assert out.getpixel((10, 480)) == im.getpixel((10, 480))  # outside the face: unchanged
     assert abs(sum(out.getpixel((260, 250))) - sum(im.getpixel((260, 250)))) <= 6  # lit cheek: about the same

@@ -450,13 +450,14 @@ def keep_face(before, after):
     # photo and the smooth light and colour from the result, so the model's even studio light replaces the
     # photo's shadows without the features changing.
     lin = lambda rgb: (rgb.astype(np.float32) / 255) ** 2.2
-    light = lambda x: cv2.GaussianBlur(x, (0, 0), 0.08 * d) + 1e-3
+    light = lambda x: cv2.GaussianBlur(x, (0, 0), 0.15 * d) + 1e-3
     w, t = lin(warped), lin(dst)
-    relit = np.clip(w * light(t) / light(w), 0, 1)
+    # Only a gentle change of light: a strong one lightens dark features such as brows into speckles.
+    relit = np.clip(w * np.clip(light(t) / light(w), 0.75, 1.6), 0, 1)
     out = relit * mask + t * (1 - mask)
     return Image.fromarray((out ** (1 / 2.2) * 255).round().astype(np.uint8))
 
-SHADOW_LIFT = float(os.environ.get("GET_IMAGE_SHADOW_LIFT", "1.0"))  # 0 leaves shadows, 1 evens them out
+SHADOW_LIFT = float(os.environ.get("GET_IMAGE_SHADOW_LIFT", "0.6"))  # 0 leaves shadows, 1 evens them out
 
 def lift_shadows(im):
     """Even out what shadow is left on the face with real pixels: estimate the light falling on the face (its
@@ -481,7 +482,7 @@ def lift_shadows(im):
     lum_light = cv2.morphologyEx(lum, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
     lum_light = cv2.GaussianBlur(lum_light, (0, 0), 0.06 * d)
     lit = float(np.percentile(lum_light[mask > 0], 80))  # the well-lit skin
-    gain = np.clip(lit / np.maximum(lum_light, 1e-4), 1, 4)
+    gain = np.clip(lit / np.maximum(lum_light, 1e-4), 1, 1.8)  # more burns out the skin and shows noise
     gain = 1 + (gain - 1) * cv2.GaussianBlur(mask, (0, 0), 0.15 * d) * SHADOW_LIFT
     out = np.clip(lin * gain[..., None], 0, 1) ** (1 / 2.2)
     return Image.fromarray((out * 255).round().astype(np.uint8))
