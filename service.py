@@ -33,7 +33,8 @@ Image.MAX_IMAGE_PIXELS = 20_000_000
 PRESETS = {
     # Name only what changes. Describing features to keep (for example "grey hairs" or "beard") makes this model
     # exaggerate or add them, even to people who have none. Asking for a new pose or expression ("facing the
-    # camera, neutral expression") makes it redraw the face as someone else, so only background and clothes change.
+    # camera, neutral expression") makes it redraw the face as someone else; that is now only asked for in the first
+    # pass, as the owner chose (ID_POSE below), and this text only changes background, light and clothes.
     # The photo is cropped to passport framing first (passport_frame), without the model, and afterwards the real
     # eyes, brows, nose and mouth are put back over the model's (keep_face). Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
@@ -48,6 +49,13 @@ UNCOVER_PROMPT = os.environ.get("GET_IMAGE_UNCOVER_PROMPT") or (
     "Remove the hand from the face and out of the picture, and any cap, hat, sunglasses, mask or hair across "
     "the face, showing the whole cheek, jaw and forehead. Change nothing else.")
 TWO_PASS = os.environ.get("GET_IMAGE_TWO_PASS", "1") != "0"
+# ID look: the first pass also turns the head to face the camera with a neutral, closed-mouth expression. That
+# redraws the face, so it no longer looks exactly like the person, and the real features are not put back
+# (they would not line up). The owner chose this; GET_IMAGE_ID_POSE=0 keeps the face as photographed instead.
+ID_POSE = os.environ.get("GET_IMAGE_ID_POSE", "1") != "0"
+ID_POSE_PROMPT = os.environ.get("GET_IMAGE_ID_POSE_PROMPT") or (
+    " Turn the head to face the camera straight on, eyes open looking into the camera, with a calm neutral "
+    "expression and the mouth closed.")
 # Model settings; change them in ~/.config/get-image/env on the Mac mini. 8-bit keeps more of the
 # person's detail than 4-bit; the 4B model fits in memory either way on a 24 GB Mac mini.
 QUANTIZE = os.environ.get("GET_IMAGE_QUANTIZE", "8")
@@ -522,7 +530,8 @@ def run_job(row):
             framed.save(directory / "input.png", format="PNG")
     if row["preset"] == "professional_portrait":
         swap = {str(directory / "raw.png"): str(directory / "uncovered.png")}
-        uncover = ["--prompt=" + UNCOVER_PROMPT if a.startswith("--prompt=") else swap.get(a, a) for a in cmd]
+        first = UNCOVER_PROMPT.replace(" Change nothing else.", ID_POSE_PROMPT) if ID_POSE else UNCOVER_PROMPT
+        uncover = ["--prompt=" + first if a.startswith("--prompt=") else swap.get(a, a) for a in cmd]
         if TWO_PASS:
             run_model(uncover, directory, timeout=3600, log=directory / "model.log")
             with Image.open(directory / "uncovered.png") as im:
@@ -530,7 +539,7 @@ def run_job(row):
                     directory / "studio_in.png", format="PNG")
             cmd = [str(directory / "studio_in.png") if a == str(directory / "input.png") else a for a in cmd]
         else:
-            cmd = [a.replace("--prompt=", "--prompt=" + UNCOVER_PROMPT.replace(" Change nothing else.", "") + " ", 1)
+            cmd = [a.replace("--prompt=", "--prompt=" + first.replace(" Change nothing else.", "") + " ", 1)
                    if a.startswith("--prompt=") else a for a in cmd]
     run_model(cmd, directory, timeout=3600, log=directory / "model.log")
     with Image.open(directory / "raw.png") as im:
@@ -538,8 +547,11 @@ def run_job(row):
         if row["preset"] in ("professional_portrait", "face_portrait"):
             out = ImageOps.fit(out, PORTRAIT_SIZE, method=Image.Resampling.LANCZOS)
         if row["preset"] == "professional_portrait":
-            with Image.open(directory / "input.png") as before:
-                out = keep_face(ImageOps.fit(before.convert("RGB"), PORTRAIT_SIZE, method=Image.Resampling.LANCZOS), out)
+            if ID_POSE:  # the head moved: frame it again; the real features would not line up, so they stay out
+                out = passport_frame(out) or out
+            else:
+                with Image.open(directory / "input.png") as before:
+                    out = keep_face(ImageOps.fit(before.convert("RGB"), PORTRAIT_SIZE, method=Image.Resampling.LANCZOS), out)
             out = lift_shadows(out)
         out.save(directory / "output.png", format="PNG")
     # Discard the raw model output and original upload after processing.

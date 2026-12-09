@@ -835,7 +835,7 @@ def test_portrait_input_is_framed(env, monkeypatch):
         job = client.post("/v1/jobs", headers=A, data={"preset": "professional_portrait"},
                           files={"image": ("a.png", png((300, 500)), "image/png")}).json()
         assert wait_done(client, f"/v1/jobs/{job['id']}")["status"] == "succeeded"
-    assert seen == [(300, 500)]
+    assert seen[0] == (300, 500)  # the photo, before the model (the ID look frames the result again too)
 
 
 def test_keep_face_puts_the_real_features_back(monkeypatch):
@@ -887,9 +887,22 @@ def test_portrait_runs_uncover_then_studio(env):
         assert wait_done(client, f"/v1/jobs/{job['id']}")["status"] == "succeeded"
     first, second = calls[-2:]
     prompt = lambda cmd: next(a for a in cmd if a.startswith("--prompt="))
-    assert prompt(first) == "--prompt=" + service.UNCOVER_PROMPT
+    assert prompt(first).startswith("--prompt=Remove the hand") and "neutral" in prompt(first)  # ID look
     assert first[first.index("--image-paths") + 1].endswith("input.png")
     assert "hand" not in prompt(second) and "studio passport photo" in prompt(second)
     assert second[second.index("--image-paths") + 1].endswith("studio_in.png")
     assert not list(service.path_for(job["id"]).glob("*.png")) or \
         sorted(p.name for p in service.path_for(job["id"]).glob("*.png")) == ["output.png"]
+
+
+def test_portrait_without_id_pose_keeps_the_face(env, monkeypatch):
+    _, calls = env
+    monkeypatch.setattr(service, "ID_POSE", False)
+    kept = []
+    monkeypatch.setattr(service, "keep_face", lambda before, after: kept.append(1) or after)
+    with TestClient(service.app) as client:
+        job = client.post("/v1/jobs", headers=A, data={"preset": "professional_portrait"},
+                          files={"image": ("a.png", png((300, 500)), "image/png")}).json()
+        assert wait_done(client, f"/v1/jobs/{job['id']}")["status"] == "succeeded"
+    first = next(a for a in calls[-2] if a.startswith("--prompt="))
+    assert first == "--prompt=" + service.UNCOVER_PROMPT and kept == [1]
