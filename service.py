@@ -34,9 +34,11 @@ PRESETS = {
     # Name only what changes. Describing features to keep (for example "grey hairs" or "beard") makes this model
     # exaggerate or add them, even to people who have none. Asking for a new pose or expression ("facing the
     # camera, neutral expression") makes it redraw the face as someone else, so only background and clothes change.
-    # The photo is cropped to passport framing first (passport_frame), without the model. Override with GET_IMAGE_PORTRAIT_PROMPT.
+    # The photo is cropped to passport framing first (passport_frame), without the model, and afterwards the real
+    # eyes, brows, nose and mouth are put back over the model's (keep_face). Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
         "Replace the background with plain white and the clothes with neat dark clothing. "
+        "Lower any hand near the face down out of the picture, showing the cheek and jaw. "
         "Do not change the face, head position, expression, age or hair."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
@@ -379,6 +381,59 @@ def passport_frame(im):
               (max(-box[0], 0), max(-box[1], 0)))
     return out.resize(PORTRAIT_SIZE, Image.Resampling.LANCZOS)
 
+def face_points(rgb):
+    """YuNet's five points of the largest face (eyes left to right in the image, nose, mouth corners), or None."""
+    import cv2
+    import numpy as np
+    if not FACE_MODEL.exists():
+        return None
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    detector = cv2.FaceDetectorYN.create(str(FACE_MODEL), "", (bgr.shape[1], bgr.shape[0]), 0.6)
+    _, faces = detector.detect(bgr)
+    if faces is None or not len(faces):
+        return None
+    f = max(faces, key=lambda f: f[2] * f[3])
+    pts = np.array(f[4:14], dtype=np.float32).reshape(5, 2)
+    if pts[0, 0] > pts[1, 0]:
+        pts[[0, 1]] = pts[[1, 0]]
+    if pts[3, 0] > pts[4, 0]:
+        pts[[3, 4]] = pts[[4, 3]]
+    return pts
+
+def keep_face(before, after):
+    """Put the real eyes, brows, nose and mouth from the photo the model was given back over the model's result,
+    lined up on the face points and blended at a soft edge, and lift dark shadows a little. The model can then
+    change the hand, clothes and background without changing who the person is. The result as it is when either
+    face is not found or the two do not line up."""
+    import cv2
+    import numpy as np
+    src, dst = np.asarray(before.convert("RGB")), np.asarray(after.convert("RGB"))
+    a, b = face_points(src), face_points(dst)
+    if a is None or b is None:
+        return after
+    m, _ = cv2.estimateAffinePartial2D(a, b, method=cv2.LMEDS)
+    if m is None:
+        return after
+    scale = float(np.hypot(m[0, 0], m[1, 0]))
+    d = float(np.linalg.norm(b[1] - b[0]))  # eye distance in the result
+    moved = np.hstack([a, np.ones((5, 1), np.float32)]) @ m.T
+    if not 0.85 <= scale <= 1.15 or float(np.abs(moved - b).max()) > 0.2 * d:
+        return after  # the model moved the face too much to line up
+    warped = cv2.warpAffine(src, m, (dst.shape[1], dst.shape[0]), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+    eyes, mouth = b[:2].mean(axis=0), b[3:].mean(axis=0)
+    top, bottom = eyes[1] - 0.5 * d, mouth[1] + 0.3 * d  # brows to below the lips
+    mask = np.zeros(dst.shape[:2], np.float32)
+    angle = float(np.degrees(np.arctan2(b[1, 1] - b[0, 1], b[1, 0] - b[0, 0])))
+    cv2.ellipse(mask, (round(float(eyes[0] + mouth[0]) / 2), round(float(top + bottom) / 2)),
+                (round(0.85 * d), round(float(bottom - top) / 2)), angle, 0, 360, 1.0, -1)
+    mask = cv2.GaussianBlur(mask, (0, 0), 0.12 * d)[..., None]
+    out = (warped * mask + dst * (1 - mask)).astype(np.uint8)
+    # Clearer face: open up dark shadows with local contrast on lightness only, half strength. Real pixels; no redraw.
+    lab = cv2.cvtColor(out, cv2.COLOR_RGB2LAB)
+    lifted = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(lab[..., 0])
+    lab[..., 0] = ((lab[..., 0].astype(np.uint16) + lifted) // 2).astype(np.uint8)
+    return Image.fromarray(cv2.cvtColor(lab, cv2.COLOR_LAB2RGB))
+
 def run_job(row):
     directory = path_for(row["id"])
     model = row["model"] if row["model"] in MODELS else DEFAULT_MODEL  # jobs queued for a removed model
@@ -413,6 +468,9 @@ def run_job(row):
         out = im.convert("RGB")
         if row["preset"] in ("professional_portrait", "face_portrait"):
             out = ImageOps.fit(out, PORTRAIT_SIZE, method=Image.Resampling.LANCZOS)
+        if row["preset"] == "professional_portrait":
+            with Image.open(directory / "input.png") as before:
+                out = keep_face(ImageOps.fit(before.convert("RGB"), PORTRAIT_SIZE, method=Image.Resampling.LANCZOS), out)
         out.save(directory / "output.png", format="PNG")
     # Discard the raw model output and original upload after processing.
     (directory / "raw.png").unlink(missing_ok=True)

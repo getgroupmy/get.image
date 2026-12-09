@@ -836,3 +836,18 @@ def test_portrait_input_is_framed(env, monkeypatch):
                           files={"image": ("a.png", png((300, 500)), "image/png")}).json()
         assert wait_done(client, f"/v1/jobs/{job['id']}")["status"] == "succeeded"
     assert seen == [(300, 500)]
+
+
+def test_keep_face_puts_the_real_features_back(monkeypatch):
+    before, after = Image.new("RGB", (400, 500), (200, 60, 60)), Image.new("RGB", (400, 500), (60, 60, 200))
+    monkeypatch.setattr(service, "face_points", lambda rgb: None)
+    assert service.keep_face(before, after) is after  # no face found: the model's result as it is
+    pts = __import__("numpy").array([[160, 200], [240, 200], [200, 240], [170, 290], [230, 290]], dtype="float32")
+    monkeypatch.setattr(service, "face_points", lambda rgb: pts)
+    out = service.keep_face(before, after)
+    middle, corner = out.getpixel((200, 240)), out.getpixel((10, 10))
+    assert middle[0] > middle[2] + 80  # the real face in the middle
+    assert corner[2] > corner[0] + 80  # the model's result elsewhere
+    moved = pts + [0, 60]  # the model moved the face too far to line up: its result as it is
+    monkeypatch.setattr(service, "face_points", lambda rgb: pts if rgb[0, 0, 0] == 200 else moved * [1, 1.4])
+    assert service.keep_face(before, after) is after
