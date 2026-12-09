@@ -361,9 +361,11 @@ def find_face(rgb):
     x, y, w, h = max(found, key=lambda f: f[2] * f[3])
     return x + w / 2, y + 0.42 * h, 1.1 * h, 0.0  # Haar boxes are tighter and their eyes sit about 42% down
 
+FACE_FILL = float(os.environ.get("GET_IMAGE_FACE_FILL", "0.55"))  # face box / photo height; 0.40 is head and shoulders
+
 def passport_frame(im):
-    """Crop a photo to passport framing around its largest face: eyes level, head and shoulders, eyes about 40%
-    from the top, 7:9. Real pixels only; white fills any part outside the photo. None when no face is found."""
+    """Crop a photo to passport framing around its largest face: eyes level, head and top of the shoulders, eyes
+    about 45% from the top, 7:9 like a 35x45 mm passport photo. Real pixels only; white fills any part outside the photo. None when no face is found."""
     import numpy as np
     rgb = np.asarray(im.convert("RGB"))
     face = find_face(rgb)
@@ -373,9 +375,11 @@ def passport_frame(im):
     im = im.convert("RGB")
     if 1 <= abs(tilt) <= 30:  # level the eyes by turning the whole photo about them; the face itself is not redrawn
         im = im.rotate(tilt, resample=Image.Resampling.BICUBIC, center=(eye_x, eye_y), fillcolor="white")
-    height = face_h / 0.40  # the face (brows to chin) about 40% of the height: head and shoulders
+    # Passport rules (ICAO, 35x45 mm): chin to crown 70-80% of the height, eyes a little above the middle.
+    # The detector's face box runs from about the brows to the chin, about 3/4 of chin to crown.
+    height = face_h / FACE_FILL
     width = height * PORTRAIT_SIZE[0] / PORTRAIT_SIZE[1]
-    top = eye_y - 0.40 * height
+    top = eye_y - 0.45 * height
     left = eye_x - width / 2
     box = tuple(round(float(v)) for v in (left, top, left + width, top + height))
     out = Image.new("RGB", (box[2] - box[0], box[3] - box[1]), "white")

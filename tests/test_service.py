@@ -821,7 +821,7 @@ def test_passport_frame(monkeypatch):
     tilted = half.rotate(-15, center=(400, 400), fillcolor="black")  # the edge now slopes 15 degrees down to the right
     monkeypatch.setattr(service, "find_face", lambda rgb: (400.0, 400.0, 200.0, 15.0))
     out = service.passport_frame(tilted)
-    row = round(out.height * 0.40) + 20  # just below the eyes
+    row = round(out.height * 0.45) + 20  # just below the eyes
     assert out.getpixel((40, row)) == out.getpixel((out.width - 40, row))  # level again: the same on both sides
     monkeypatch.setattr(service, "find_face", lambda rgb: (400.0, 400.0, 200.0, 0.0))
     out = service.passport_frame(tilted)
