@@ -851,3 +851,14 @@ def test_keep_face_puts_the_real_features_back(monkeypatch):
     moved = pts + [0, 60]  # the model moved the face too far to line up: its result as it is
     monkeypatch.setattr(service, "face_points", lambda rgb: pts if rgb[0, 0, 0] == 200 else moved * [1, 1.4])
     assert service.keep_face(before, after) is after
+
+
+def test_keep_face_does_not_put_a_cover_back(monkeypatch):
+    import numpy as np
+    pts = np.array([[160, 200], [240, 200], [200, 240], [170, 290], [230, 290]], dtype="float32")
+    monkeypatch.setattr(service, "face_points", lambda rgb: pts)
+    before = Image.new("RGB", (400, 500), (150, 120, 100))
+    before.paste((10, 10, 10), (120, 150, 280, 225))  # sunglasses over the eyes
+    after = Image.new("RGB", (400, 500), (150, 120, 100))  # the model took them off
+    out = service.keep_face(before, after)
+    assert sum(out.getpixel((160, 200))) > 200  # the eyes are the model's, not the dark glasses

@@ -38,7 +38,8 @@ PRESETS = {
     # eyes, brows, nose and mouth are put back over the model's (keep_face). Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
         "Replace the background with plain white and the clothes with neat dark clothing. "
-        "Lower any hand near the face down out of the picture, showing the cheek and jaw. "
+        "Remove anything covering the face or head, such as a hand, cap, hat, sunglasses or mask, showing the "
+        "whole face, forehead and hair. "
         "Do not change the face, head position, expression, age or hair."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
@@ -400,6 +401,8 @@ def face_points(rgb):
         pts[[3, 4]] = pts[[4, 3]]
     return pts
 
+COVER_DIFF = 45  # mean grey difference (0-255) above which a covering was taken off, not just redrawn
+
 def keep_face(before, after):
     """Put the real eyes, brows, nose and mouth from the photo the model was given back over the model's result,
     lined up on the face points and blended at a soft edge, and lift dark shadows a little. The model can then
@@ -426,6 +429,17 @@ def keep_face(before, after):
     angle = float(np.degrees(np.arctan2(b[1, 1] - b[0, 1], b[1, 0] - b[0, 0])))
     cv2.ellipse(mask, (round(float(eyes[0] + mouth[0]) / 2), round(float(top + bottom) / 2)),
                 (round(0.85 * d), round(float(bottom - top) / 2)), angle, 0, 360, 1.0, -1)
+    # Where the photo had something over the features (sunglasses, a mask, a cap's shadow) and the model took it
+    # off, the two differ a lot: keep the model's eyes or mouth there, rather than putting the cover back.
+    split = round(float(eyes[1] + b[2, 1]) / 2)  # between the eyes and the nose tip
+    grey = lambda rgb: cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    diff = np.abs(grey(warped) - grey(dst))
+    for part in (np.s_[:split], np.s_[split:]):
+        inside = mask[part] > 0
+        if inside.any() and float(diff[part][inside].mean()) > COVER_DIFF:
+            mask[part] = 0
+    if not mask.any():
+        return after
     mask = cv2.GaussianBlur(mask, (0, 0), 0.12 * d)[..., None]
     out = (warped * mask + dst * (1 - mask)).astype(np.uint8)
     # Clearer face: open up dark shadows with local contrast on lightness only, half strength. Real pixels; no redraw.
