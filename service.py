@@ -37,13 +37,17 @@ PRESETS = {
     # The photo is cropped to passport framing first (passport_frame), without the model, and afterwards the real
     # eyes, brows, nose and mouth are put back over the model's (keep_face). Override with GET_IMAGE_PORTRAIT_PROMPT.
     "professional_portrait": os.environ.get("GET_IMAGE_PORTRAIT_PROMPT") or (
-        "Take the hand away from the face and out of the picture, and remove any cap, hat, sunglasses, mask, "
-        "earphones, jewellery and hair across the face, showing the whole face, cheeks, jaw and forehead. "
         "Make it a studio passport photo: plain white background, soft even front lighting with no shadows on "
         "the face, neat dark clothing. "
         "Do not change the face, head position, expression, age or hair."),
     "white_background": "Replace the background with plain white. Preserve the subject, face, clothing and composition as closely as possible.",
 }
+# Portraits run the model twice: first only this, because one short instruction is followed far more often
+# than the same words inside a longer one (a hand on the face stayed when asked for along with the rest).
+UNCOVER_PROMPT = os.environ.get("GET_IMAGE_UNCOVER_PROMPT") or (
+    "Remove the hand from the face and out of the picture, and any cap, hat, sunglasses, mask or hair across "
+    "the face, showing the whole cheek, jaw and forehead. Change nothing else.")
+TWO_PASS = os.environ.get("GET_IMAGE_TWO_PASS", "1") != "0"
 # Model settings; change them in ~/.config/get-image/env on the Mac mini. 8-bit keeps more of the
 # person's detail than 4-bit; the 4B model fits in memory either way on a 24 GB Mac mini.
 QUANTIZE = os.environ.get("GET_IMAGE_QUANTIZE", "8")
@@ -516,6 +520,18 @@ def run_job(row):
             framed = passport_frame(im)
         if framed is not None:
             framed.save(directory / "input.png", format="PNG")
+    if row["preset"] == "professional_portrait":
+        swap = {str(directory / "raw.png"): str(directory / "uncovered.png")}
+        uncover = ["--prompt=" + UNCOVER_PROMPT if a.startswith("--prompt=") else swap.get(a, a) for a in cmd]
+        if TWO_PASS:
+            run_model(uncover, directory, timeout=3600, log=directory / "model.log")
+            with Image.open(directory / "uncovered.png") as im:
+                ImageOps.fit(im.convert("RGB"), PORTRAIT_SIZE, method=Image.Resampling.LANCZOS).save(
+                    directory / "studio_in.png", format="PNG")
+            cmd = [str(directory / "studio_in.png") if a == str(directory / "input.png") else a for a in cmd]
+        else:
+            cmd = [a.replace("--prompt=", "--prompt=" + UNCOVER_PROMPT.replace(" Change nothing else.", "") + " ", 1)
+                   if a.startswith("--prompt=") else a for a in cmd]
     run_model(cmd, directory, timeout=3600, log=directory / "model.log")
     with Image.open(directory / "raw.png") as im:
         out = im.convert("RGB")
@@ -528,6 +544,8 @@ def run_job(row):
         out.save(directory / "output.png", format="PNG")
     # Discard the raw model output and original upload after processing.
     (directory / "raw.png").unlink(missing_ok=True)
+    (directory / "uncovered.png").unlink(missing_ok=True)
+    (directory / "studio_in.png").unlink(missing_ok=True)
     (directory / "input.png").unlink(missing_ok=True)
     (directory / "ref.png").unlink(missing_ok=True)
     (directory / "model.log").unlink(missing_ok=True)

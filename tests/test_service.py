@@ -704,7 +704,7 @@ def test_portrait_redo_with_reference_and_comment(env):
     assert '"lighter shirt please"' in prompt and prompt.endswith("Do not change any facial features.")
     # The earlier portrait is not given to the model: it would copy that face instead of the real one.
     paths = cmd[cmd.index("--image-paths") + 1:]
-    assert [p.rsplit("/", 1)[-1] for p in paths] == ["input.png"]
+    assert [p.rsplit("/", 1)[-1] for p in paths] == ["studio_in.png"]  # the first pass, not ref.png
 
 
 def test_feedback_after_the_job_is_deleted(console):
@@ -877,3 +877,19 @@ def test_lift_shadows_brightens_the_shaded_side_only(monkeypatch):
     assert sum(out.getpixel((150, 250))) > sum(im.getpixel((150, 250))) + 30  # shaded cheek lifted, gently
     assert out.getpixel((10, 480)) == im.getpixel((10, 480))  # outside the face: unchanged
     assert abs(sum(out.getpixel((260, 250))) - sum(im.getpixel((260, 250)))) <= 6  # lit cheek: about the same
+
+
+def test_portrait_runs_uncover_then_studio(env):
+    _, calls = env
+    with TestClient(service.app) as client:
+        job = client.post("/v1/jobs", headers=A, data={"preset": "professional_portrait"},
+                          files={"image": ("a.png", png((300, 500)), "image/png")}).json()
+        assert wait_done(client, f"/v1/jobs/{job['id']}")["status"] == "succeeded"
+    first, second = calls[-2:]
+    prompt = lambda cmd: next(a for a in cmd if a.startswith("--prompt="))
+    assert prompt(first) == "--prompt=" + service.UNCOVER_PROMPT
+    assert first[first.index("--image-paths") + 1].endswith("input.png")
+    assert "hand" not in prompt(second) and "studio passport photo" in prompt(second)
+    assert second[second.index("--image-paths") + 1].endswith("studio_in.png")
+    assert not list(service.path_for(job["id"]).glob("*.png")) or \
+        sorted(p.name for p in service.path_for(job["id"]).glob("*.png")) == ["output.png"]
