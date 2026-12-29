@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, pc-linux]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
